@@ -508,6 +508,9 @@ func (s *SSEServer) Start(addr string) error {
 // shut down, Start and new SSE or message requests fail. Shutdown before
 // an HTTP server exists is a no-op so a later Start can still listen.
 func (s *SSEServer) Shutdown(ctx context.Context) error {
+	if s.server != nil {
+		s.server.StopTaskStore() // durable tasks: stop store retries and purge
+	}
 	s.mu.RLock()
 	srv := s.srv
 	s.mu.RUnlock()
