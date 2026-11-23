@@ -74,8 +74,8 @@ func (s *MCPServer) handleSubscriptionsListen(
 		}
 	}
 
-	// The Tasks specification requires this check even when task notifications
-	// are unsupported and clients must poll tasks/get.
+	// The Tasks specification requires the extension to be declared before a
+	// client may subscribe to task notifications.
 	if len(request.Params.Notifications.TaskIDs) > 0 {
 		info := RequestProtocolInfoFromContext(ctx)
 		if info == nil || info.ClientCapabilities == nil ||
@@ -214,6 +214,12 @@ func (s *MCPServer) allowedSubscriptions(want mcp.SubscriptionFilter) mcp.Subscr
 	}
 	if len(want.ResourceSubscriptions) > 0 && s.capabilities.resources != nil && s.capabilities.resources.subscribe {
 		allowed.ResourceSubscriptions = append([]string(nil), want.ResourceSubscriptions...)
+	}
+	// Task notifications are agreed when the server runs tasks at all; the
+	// tasks extension capability gate has already rejected non-declaring
+	// requesters upstream in handleSubscriptionsListen.
+	if len(want.TaskIDs) > 0 && s.capabilities.tasks != nil {
+		allowed.TaskIDs = append([]string(nil), want.TaskIDs...)
 	}
 	return allowed
 }

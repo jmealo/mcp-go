@@ -52,19 +52,22 @@ type SubscriptionFilter struct {
 	// ResourceSubscriptions opts in to notifications/resources/updated for the
 	// listed resource URIs. It replaces the resources/subscribe RPC.
 	ResourceSubscriptions []string `json:"resourceSubscriptions,omitempty"`
-	// TaskIDs requests notifications/tasks for the listed task IDs and requires
-	// the Tasks extension capability. Unsupported task subscriptions are omitted
-	// from the acknowledged filter.
+	// TaskIDs opts in to notifications/tasks for the listed task IDs
+	// (SEP-2663). Requesting it requires the io.modelcontextprotocol/tasks
+	// extension to be declared on the request; the server gates on it in
+	// handleSubscriptionsListen. Task subscriptions a server cannot serve
+	// (no task capability) are omitted from the acknowledged filter.
 	TaskIDs []string `json:"taskIds,omitempty"`
 }
 
-// IsEmpty reports whether the filter requests no supported notifications.
-// TaskIDs does not participate because task notifications are unsupported.
+// IsEmpty reports whether the filter requests no notifications the server
+// agreed to serve, including task subscriptions.
 func (f SubscriptionFilter) IsEmpty() bool {
 	return !f.ToolsListChanged &&
 		!f.PromptsListChanged &&
 		!f.ResourcesListChanged &&
-		len(f.ResourceSubscriptions) == 0
+		len(f.ResourceSubscriptions) == 0 &&
+		len(f.TaskIDs) == 0
 }
 
 // SubscriptionsListenRequest opens a long-lived stream for receiving

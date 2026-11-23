@@ -42,7 +42,7 @@ func TestSubscriptionsListen_TaskIdsRequireExtension(t *testing.T) {
 	srv := NewMCPServer("gate-test", "1.0.0", WithToolCapabilities(true))
 	req := mcp.SubscriptionsListenRequest{
 		Params: mcp.SubscriptionsListenParams{
-			Notifications: mcp.SubscriptionFilter{TaskIds: []string{"some-task"}},
+			Notifications: mcp.SubscriptionFilter{TaskIDs: []string{"some-task"}},
 		},
 	}
 
@@ -85,7 +85,7 @@ func TestSubscriptionsListen_TaskIdsRequireExtension(t *testing.T) {
 		require.Equal(t, mcp.MethodNotificationSubscriptionsAcknowledged, ack.Method)
 		notifications, ok := ack.Params.AdditionalFields["notifications"].(mcp.SubscriptionFilter)
 		require.True(t, ok, "ack params carry the notifications filter")
-		assert.Empty(t, notifications.TaskIds,
+		assert.Empty(t, notifications.TaskIDs,
 			"a server that pushes no notifications/tasks must not agree to taskIds")
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for subscriptions/acknowledged")
