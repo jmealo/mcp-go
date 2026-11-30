@@ -325,6 +325,7 @@ type MCPServer struct {
 	maxConcurrentTasks           *int                 // Optional limit on concurrent running tasks
 	defaultTaskTTLMs             *int64               // Fallback TTL applied when client supplies none
 	defaultTaskPollIntervalMs    *int64               // Suggested poll interval advertised on created tasks
+	taskIDGenerator              TaskIDGenerator      // Optional; nil means a UUID v4
 	activeTasks                  int                  // Current count of running (non-terminal) tasks
 	inflightCancels              sync.Map             // inflightRequestKey -> context.CancelFunc
 	inputValidator               *inputSchemaValidator
@@ -767,6 +768,21 @@ func WithTaskPollInterval(pollIntervalMs int64) ServerOption {
 		if pollIntervalMs > 0 {
 			s.defaultTaskPollIntervalMs = &pollIntervalMs
 		}
+	}
+}
+
+// TaskIDGenerator returns the ID for a task about to be created for request.
+// The ID is the only handle on the task: anyone who holds it can call
+// tasks/get and tasks/result, so it must be unguessable. Return "" to use the
+// default UUID v4.
+type TaskIDGenerator func(ctx context.Context, request mcp.CallToolRequest) string
+
+// WithTaskIDGenerator sets how task IDs are built, for example to put a
+// readable prefix in front of a random part. A generated ID that is already
+// in use is refused rather than replacing the existing task.
+func WithTaskIDGenerator(gen TaskIDGenerator) ServerOption {
+	return func(s *MCPServer) {
+		s.taskIDGenerator = gen
 	}
 }
 
@@ -2644,8 +2660,13 @@ func (s *MCPServer) handleTaskAugmentedToolCall(
 		}
 	}
 
-	// Generate task ID (UUID v4)
-	taskID := uuid.New().String()
+	taskID := ""
+	if s.taskIDGenerator != nil {
+		taskID = s.taskIDGenerator(ctx, request)
+	}
+	if taskID == "" {
+		taskID = uuid.New().String()
+	}
 
 	// Extract TTL from task params.
 	var ttl *int64
@@ -3518,6 +3539,13 @@ func (s *MCPServer) createTaskFor(ctx context.Context, taskID string, toolName s
 			s.tasksMu.Unlock()
 			return nil, fmt.Errorf("max concurrent tasks limit reached (%d)", *s.maxConcurrentTasks)
 		}
+	}
+
+	// A generated ID could collide; replacing the entry would hand one
+	// caller's task to another.
+	if _, exists := s.tasks[taskID]; exists {
+		s.tasksMu.Unlock()
+		return nil, fmt.Errorf("task ID %q is already in use", taskID)
 	}
 
 	// Increment active task counter and insert task atomically
