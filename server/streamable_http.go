@@ -1073,6 +1073,17 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 
 	// Process message through MCPServer
 	response := s.server.HandleMessage(ctx, rawData)
+	// A result that cannot be encoded, such as one holding NaN, is answered
+	// with an INTERNAL_ERROR rather than an empty body or no event at all.
+	if result, ok := response.(mcp.JSONRPCResponse); ok {
+		if _, err := json.Marshal(result); err != nil {
+			response = createErrorResponse(
+				result.ID.Value(),
+				mcp.INTERNAL_ERROR,
+				fmt.Sprintf("failed to marshal response: %v", err),
+			)
+		}
+	}
 	if listening {
 		// Stop broadcasts before draining what is already queued.
 		s.server.unregisterListenSession(session)
@@ -1262,6 +1273,19 @@ func (s *StreamableHTTPServer) handleGet(w HTTPResponseWriter, r *HTTPRequest) {
 		return
 	}
 
+	// A terminated or unknown session must get 404, as it does on POST.
+	if sessionID := r.header().Get(HeaderKeySessionID); sessionID != "" {
+		isTerminated, err := s.resolveSessionIdManager(r).Validate(sessionID)
+		if err != nil {
+			writeHTTPError(w, "Invalid session ID", http.StatusNotFound)
+			return
+		}
+		if isTerminated {
+			writeHTTPError(w, "Session terminated", http.StatusNotFound)
+			return
+		}
+	}
+
 	// A GET carrying Last-Event-ID resumes a previously broken SSE stream
 	// rather than opening a fresh listening stream.
 	if s.eventStore != nil {
@@ -1272,7 +1296,6 @@ func (s *StreamableHTTPServer) handleGet(w HTTPResponseWriter, r *HTTPRequest) {
 	}
 
 	sessionID := r.header().Get(HeaderKeySessionID)
-	// The MCP specification doesn't require validating session ID for GET requests.
 	// If no session ID is provided by the client, generate one using the configured SessionIdManager
 	// so that custom session id generators are honored consistently across POST/GET flows.
 	if sessionID == "" {
@@ -1797,17 +1820,23 @@ func newSessionResourcesStore() *sessionResourcesStore {
 func (s *sessionResourcesStore) get(sessionID string) map[string]ServerResource {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	cloned := make(map[string]ServerResource, len(s.resources[sessionID]))
-	maps.Copy(cloned, s.resources[sessionID])
-	return cloned
+	return cloneSessionEntries(s.resources[sessionID])
 }
 
 func (s *sessionResourcesStore) set(sessionID string, resources map[string]ServerResource) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	cloned := make(map[string]ServerResource, len(resources))
-	maps.Copy(cloned, resources)
-	s.resources[sessionID] = cloned
+	s.resources[sessionID] = cloneSessionEntries(resources)
+}
+
+func (s *sessionResourcesStore) update(sessionID string, add map[string]ServerResource, remove []string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	updated, changed := applySessionEntries(s.resources[sessionID], add, remove)
+	if changed {
+		s.resources[sessionID] = updated
+	}
+	return changed
 }
 
 func (s *sessionResourcesStore) delete(sessionID string) {
@@ -1830,17 +1859,23 @@ func newSessionResourceTemplatesStore() *sessionResourceTemplatesStore {
 func (s *sessionResourceTemplatesStore) get(sessionID string) map[string]ServerResourceTemplate {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	cloned := make(map[string]ServerResourceTemplate, len(s.templates[sessionID]))
-	maps.Copy(cloned, s.templates[sessionID])
-	return cloned
+	return cloneSessionEntries(s.templates[sessionID])
 }
 
 func (s *sessionResourceTemplatesStore) set(sessionID string, templates map[string]ServerResourceTemplate) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	cloned := make(map[string]ServerResourceTemplate, len(templates))
-	maps.Copy(cloned, templates)
-	s.templates[sessionID] = cloned
+	s.templates[sessionID] = cloneSessionEntries(templates)
+}
+
+func (s *sessionResourceTemplatesStore) update(sessionID string, add map[string]ServerResourceTemplate, remove []string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	updated, changed := applySessionEntries(s.templates[sessionID], add, remove)
+	if changed {
+		s.templates[sessionID] = updated
+	}
+	return changed
 }
 
 func (s *sessionResourceTemplatesStore) delete(sessionID string) {
@@ -2151,12 +2186,20 @@ func (s *streamableHttpSession) SetSessionResources(resources map[string]ServerR
 	s.resources.set(s.sessionID, resources)
 }
 
+func (s *streamableHttpSession) updateSessionResources(add map[string]ServerResource, remove []string) bool {
+	return s.resources.update(s.sessionID, add, remove)
+}
+
 func (s *streamableHttpSession) GetSessionResourceTemplates() map[string]ServerResourceTemplate {
 	return s.resourceTemplates.get(s.sessionID)
 }
 
 func (s *streamableHttpSession) SetSessionResourceTemplates(templates map[string]ServerResourceTemplate) {
 	s.resourceTemplates.set(s.sessionID, templates)
+}
+
+func (s *streamableHttpSession) updateSessionResourceTemplates(add map[string]ServerResourceTemplate, remove []string) bool {
+	return s.resourceTemplates.update(s.sessionID, add, remove)
 }
 
 var (
