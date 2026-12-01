@@ -18,6 +18,7 @@ func newTaskServer(t *testing.T, handler server.ToolHandlerFunc) *server.MCPServ
 	t.Helper()
 	srv := server.NewMCPServer("task-test", "1.0.0",
 		server.WithTaskCapabilities(true, true, true),
+		server.WithTasksExtension(),
 	)
 	srv.AddTool(
 		mcp.NewTool("deploy", mcp.WithTaskSupport(mcp.TaskSupportRequired)),
@@ -146,6 +147,7 @@ func TestCallTaskTool_ResolutionCancelledTask(t *testing.T) {
 
 	srv := server.NewMCPServer("task-test", "1.0.0",
 		server.WithTaskCapabilities(true, true, true),
+		server.WithTasksExtension(),
 		server.WithTaskHooks(hooks),
 	)
 	srv.AddTool(

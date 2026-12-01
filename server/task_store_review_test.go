@@ -131,7 +131,7 @@ func TestTaskStore_UnsavedOutcomeIsRetriedNotReported(t *testing.T) {
 // concurrency slot and its waiters are released.
 func TestTaskStore_ExpiryDuringRetryReleasesSlot(t *testing.T) {
 	store := newGatedStore()
-	s := NewMCPServer("s", "1", WithTaskCapabilities(true, true, true), WithTaskStore(store), WithMaxConcurrentTasks(1))
+	s := NewMCPServer("s", "1", WithTaskCapabilities(true, true, true), WithTasksExtension(), WithTaskStore(store), WithMaxConcurrentTasks(1))
 	t.Cleanup(s.StopTaskStore)
 	s.taskStoreRetryMin, s.taskStoreRetryMax = time.Millisecond, time.Millisecond
 	s.AddTool(taskTool("work"), func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -229,7 +229,7 @@ func TestTaskStore_CancelDuringPendingOutcomeIsRefused(t *testing.T) {
 // slot used, and reports nothing terminal (the store still has it running).
 func TestTaskStore_StopDuringPendingOutcome(t *testing.T) {
 	store := newGatedStore()
-	s := NewMCPServer("s", "1", WithTaskCapabilities(true, true, true), WithTaskStore(store), WithMaxConcurrentTasks(1))
+	s := NewMCPServer("s", "1", WithTaskCapabilities(true, true, true), WithTasksExtension(), WithTaskStore(store), WithMaxConcurrentTasks(1))
 	s.taskStoreRetryMin, s.taskStoreRetryMax = time.Hour, time.Hour
 	s.AddTool(taskTool("work"), func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		return mcp.NewToolResultText("unsaved"), nil
@@ -362,7 +362,7 @@ func TestTaskStore_PurgeLivesWithServer(t *testing.T) {
 func TestTaskStore_ResumeAfterAnsweredRound(t *testing.T) {
 	store := NewMemoryTaskStore(nil)
 	ctx := modernTasksCtx(t.Context())
-	a := NewMCPServer("a", "1", WithTaskCapabilities(true, true, true), WithTaskStore(store))
+	a := NewMCPServer("a", "1", WithTaskCapabilities(true, true, true), WithTasksExtension(), WithTaskStore(store))
 	block := make(chan struct{})
 	defer close(block)
 	a.AddTool(taskTool("rounds"), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -383,7 +383,7 @@ func TestTaskStore_ResumeAfterAnsweredRound(t *testing.T) {
 	require.Nil(t, reqErr)
 	waitStored(t, store, id, func(r TaskRecord) bool { return string(r.ResumeState) == `"in round 2"` })
 
-	b := NewMCPServer("b", "1", WithTaskCapabilities(true, true, true), WithTaskStore(store))
+	b := NewMCPServer("b", "1", WithTaskCapabilities(true, true, true), WithTasksExtension(), WithTaskStore(store))
 	var gotState string
 	var gotAnswer bool
 	b.AddTool(taskTool("rounds"), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -409,14 +409,14 @@ func TestTaskStore_ResumeAfterAnsweredRound(t *testing.T) {
 func TestTaskStore_RemoteInputRequiredShowsRequests(t *testing.T) {
 	store := NewMemoryTaskStore(nil)
 	ctx := modernTasksCtx(t.Context())
-	a := NewMCPServer("a", "1", WithTaskCapabilities(true, true, true), WithTaskStore(store))
+	a := NewMCPServer("a", "1", WithTaskCapabilities(true, true, true), WithTasksExtension(), WithTaskStore(store))
 	inputRoundTool(a, "ask", []string{"q1"})
 	created, reqErr := a.handleToolCall(ctx, 1, mcp.CallToolRequest{Params: mcp.CallToolParams{Name: "ask"}})
 	require.Nil(t, reqErr)
 	id := created.(*mcp.CreateTaskResult).Task.TaskId
 	waitStored(t, store, id, func(r TaskRecord) bool { return r.Task.Status == mcp.TaskStatusInputRequired })
 
-	b := NewMCPServer("b", "1", WithTaskCapabilities(true, true, true), WithTaskStore(store))
+	b := NewMCPServer("b", "1", WithTaskCapabilities(true, true, true), WithTasksExtension(), WithTaskStore(store))
 	got, reqErr := b.handleGetTask(ctx, 2, mcp.GetTaskRequest{Params: mcp.GetTaskParams{TaskId: id}})
 	require.Nil(t, reqErr)
 	assert.Equal(t, mcp.TaskStatusInputRequired, got.Status)
@@ -509,7 +509,7 @@ func TestTaskStore_ResumeRespectsMaxConcurrentTasks(t *testing.T) {
 	store := NewMemoryTaskStore(nil)
 	one := record(t, store, "one", "work", mcp.TaskStatusWorking, `{"method":"tools/call","params":{"name":"work"}}`)
 	two := record(t, store, "two", "work", mcp.TaskStatusWorking, `{"method":"tools/call","params":{"name":"work"}}`)
-	b := NewMCPServer("b", "1", WithTaskCapabilities(true, true, true), WithTaskStore(store), WithMaxConcurrentTasks(1))
+	b := NewMCPServer("b", "1", WithTaskCapabilities(true, true, true), WithTasksExtension(), WithTaskStore(store), WithMaxConcurrentTasks(1))
 	release := make(chan struct{})
 	defer close(release)
 	b.AddTool(taskTool("work"), func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -556,7 +556,7 @@ func (f failInputRequired) Update(ctx context.Context, rec TaskRecord) (TaskReco
 func TestTaskStore_UnsavedInputStateFailsTheTask(t *testing.T) {
 	store := failInputRequired{NewMemoryTaskStore(nil)}
 	ctx := modernTasksCtx(t.Context())
-	s := NewMCPServer("s", "1", WithTaskCapabilities(true, true, true), WithTaskStore(store))
+	s := NewMCPServer("s", "1", WithTaskCapabilities(true, true, true), WithTasksExtension(), WithTaskStore(store))
 	inputRoundTool(s, "ask", []string{"q1"})
 	created, reqErr := s.handleToolCall(ctx, 1, mcp.CallToolRequest{Params: mcp.CallToolParams{Name: "ask"}})
 	require.Nil(t, reqErr)

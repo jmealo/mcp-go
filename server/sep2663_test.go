@@ -368,6 +368,7 @@ func buildModernContext(ctx context.Context, _ *MCPServer) context.Context {
 func TestSEP2663_TaskPollIntervalSurfaced(t *testing.T) {
 	srv := NewMCPServer("test", "1.0.0",
 		WithTaskCapabilities(true, true, true),
+		WithTasksExtension(),
 		WithTaskPollInterval(1200),
 	)
 	srv.AddTool(

@@ -15,7 +15,7 @@ import (
 )
 
 func durableServer(store TaskStore) *MCPServer {
-	return NewMCPServer("t", "1", WithTaskCapabilities(true, true, true), WithTaskStore(store))
+	return NewMCPServer("t", "1", WithTaskCapabilities(true, true, true), WithTasksExtension(), WithTaskStore(store))
 }
 
 func startLegacyTask(t *testing.T, s *MCPServer, tool string) string {
@@ -334,7 +334,7 @@ func TestTaskStore_RefusedResultIsNeverReported(t *testing.T) {
 
 // Without a store, nothing about tasks changes (the default).
 func TestTaskStore_DefaultIsInProcess(t *testing.T) {
-	s := NewMCPServer("t", "1", WithTaskCapabilities(true, true, true))
+	s := NewMCPServer("t", "1", WithTaskCapabilities(true, true, true), WithTasksExtension())
 	assert.Nil(t, s.taskStore)
 	report, err := s.ResumeTasks(t.Context())
 	require.NoError(t, err)

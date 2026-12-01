@@ -264,7 +264,7 @@ func TestAwaitTaskInput_BufferedAnswerAfterExpiry(t *testing.T) {
 							"confirm": mcp.NewElicitationInputRequest(mcp.ElicitationParams{
 								Mode: mcp.ElicitationModeForm, Message: "Continue?",
 							}),
-						})
+						}, nil)
 						returned <- ok
 					}()
 					select {

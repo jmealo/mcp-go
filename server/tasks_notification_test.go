@@ -67,7 +67,7 @@ func subscribeToTask(t *testing.T, srv *MCPServer, taskIDs ...string) (*listenSe
 // TestSubscriptionsListen_TaskIDsEchoedInAck verifies a task-running server
 // agrees to the requested task subscriptions and echoes them in the ack.
 func TestSubscriptionsListen_TaskIDsEchoedInAck(t *testing.T) {
-	srv := NewMCPServer("push-test", "1.0.0", WithTaskCapabilities(true, true, true))
+	srv := NewMCPServer("push-test", "1.0.0", WithTaskCapabilities(true, true, true), WithTasksExtension())
 
 	session, stop := subscribeToTask(t, srv, "task-a", "task-b")
 	defer stop()
@@ -86,7 +86,7 @@ func TestSubscriptionsListen_TaskIDsEchoedInAck(t *testing.T) {
 // notifications/tasks with the status-specific payload inlined, while a
 // registered non-subscriber receives nothing.
 func TestTaskNotifications_PushedToSubscribers(t *testing.T) {
-	srv := NewMCPServer("push-test", "1.0.0", WithTaskCapabilities(true, true, true))
+	srv := NewMCPServer("push-test", "1.0.0", WithTaskCapabilities(true, true, true), WithTasksExtension())
 
 	subscriber, stop := subscribeToTask(t, srv, "push-task")
 	defer stop()

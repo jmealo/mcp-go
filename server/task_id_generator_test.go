@@ -13,6 +13,7 @@ import (
 func taskIDServer(gen TaskIDGenerator) *MCPServer {
 	srv := NewMCPServer("test", "1.0.0",
 		WithTaskCapabilities(true, true, true),
+		WithTasksExtension(),
 		WithTaskIDGenerator(gen),
 	)
 	srv.AddTool(

@@ -15,7 +15,7 @@ import (
 // stores the session as the map key. notifyTaskSubscribers must reach those
 // sessions too, or a modern task's subscriber over HTTP never gets a push.
 func TestTaskNotifications_PushedToListenSession(t *testing.T) {
-	srv := NewMCPServer("push-test", "1.0.0", WithTaskCapabilities(true, true, true))
+	srv := NewMCPServer("push-test", "1.0.0", WithTaskCapabilities(true, true, true), WithTasksExtension())
 
 	session := newListenSession()
 	srv.registerListenSession(session)
@@ -35,7 +35,7 @@ func TestTaskNotifications_PushedToListenSession(t *testing.T) {
 		defer close(done)
 		_, _ = srv.handleSubscriptionsListen(ctx, 21, mcp.SubscriptionsListenRequest{
 			Params: mcp.SubscriptionsListenParams{
-				Notifications: mcp.SubscriptionFilter{TaskIds: []string{"http-task"}},
+				Notifications: mcp.SubscriptionFilter{TaskIDs: []string{"http-task"}},
 			},
 		})
 	}()
