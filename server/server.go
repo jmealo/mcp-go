@@ -320,6 +320,9 @@ type MCPServer struct {
 	purgeOnce                    sync.Once
 	taskStoreCtx                 context.Context // ended by StopTaskStore
 	taskStoreStop                context.CancelFunc
+	taskAdmission                func(context.Context) error // see WithTaskAdmission
+	resumeSkipLocal              bool                        // see WithResumeSkipLocal
+	ownershipLostHook            func(taskID string)         // see WithOwnershipLostHook
 	remoteTaskPoll               time.Duration
 	expiredTasks                 map[string]time.Time // Tracks recently expired task IDs with expiration timestamp
 	maxConcurrentTasks           *int                 // Optional limit on concurrent running tasks
@@ -3538,6 +3541,13 @@ func (s *MCPServer) createTaskFor(ctx context.Context, taskID string, toolName s
 
 	// Single critical section for check + increment + insert
 	s.tasksMu.Lock()
+
+	// The admission check runs under tasksMu, like DropLocalTasks: a fence
+	// either refuses this task or finds it in s.tasks and drops it.
+	if err := s.admitTask(ctx); err != nil {
+		s.tasksMu.Unlock()
+		return nil, err
+	}
 
 	// Check concurrent task limit
 	if s.maxConcurrentTasks != nil && *s.maxConcurrentTasks > 0 {

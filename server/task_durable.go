@@ -292,6 +292,15 @@ func (s *MCPServer) holds(entry *taskEntry) bool {
 // dropLostTask stops a task another server has taken over: it cancels the
 // handler and removes the entry, so readers here are served from the store.
 func (s *MCPServer) dropLostTask(entry *taskEntry) {
+	if s.dropEntry(entry, "task store: another server resumed this task; stopping it here") && s.ownershipLostHook != nil {
+		s.ownershipLostHook(entry.task.TaskId)
+	}
+}
+
+// dropEntry stops entry's handler and removes it from s.tasks with no store
+// access; local waiters wake and re-read the task from the store. It reports
+// whether this call dropped it (false: already completed or dropped).
+func (s *MCPServer) dropEntry(entry *taskEntry, msg string, args ...any) bool {
 	s.tasksMu.Lock()
 	id := entry.task.TaskId
 	if s.tasks[id] == entry {
@@ -311,8 +320,9 @@ func (s *MCPServer) dropLostTask(entry *taskEntry) {
 		cancel()
 	}
 	if first {
-		s.logTaskStore("task store: another server resumed this task; stopping it here", "task", id)
+		s.logTaskStore(msg, append([]any{"task", id}, args...)...)
 	}
+	return first
 }
 
 // persistLocalState writes entry's current non-terminal state. A record that
@@ -487,6 +497,7 @@ type ResumeReport struct {
 	Racing    []string // changed or claimed by another writer during the resume
 	Expired   []string // past ExpiresAt; deleted
 	OverLimit []string // failed: over WithMaxConcurrentTasks at resume
+	Skipped   []string // not run for a reason local to this server (WithResumeSkipLocal); left for another server
 	Purged    int      // expired records deleted by DeleteExpired
 }
 
@@ -541,6 +552,8 @@ func (s *MCPServer) ResumeTasks(ctx context.Context, opts ...ResumeOption) (Resu
 			report.Expired = append(report.Expired, id)
 		case resumeOverLimit:
 			report.OverLimit = append(report.OverLimit, id)
+		case resumeSkipped:
+			report.Skipped = append(report.Skipped, id)
 		}
 	}
 	return report, errors.Join(errs...)
@@ -574,6 +587,7 @@ const (
 	resumeRacing
 	resumeExpired
 	resumeOverLimit
+	resumeSkipped
 )
 
 // failStoredTask ends a record this process does not run as failed.
@@ -621,7 +635,13 @@ func (s *MCPServer) resumeTask(ctx context.Context, rec TaskRecord, cfg resumeCo
 	if !isTaskTool && (!isRegularTool || regularTool.Tool.Execution == nil ||
 		(regularTool.Tool.Execution.TaskSupport != mcp.TaskSupportOptional &&
 			regularTool.Tool.Execution.TaskSupport != mcp.TaskSupportRequired)) {
+		if s.resumeSkipLocal {
+			return resumeSkipped, nil
+		}
 		return s.failStoredTask(ctx, rec, fmt.Errorf("tool %q is not registered for task execution on this server", rec.ToolName))
+	}
+	if s.resumeSkipLocal && (atLimit || s.admitTask(ctx) != nil) {
+		return resumeSkipped, nil
 	}
 	if atLimit {
 		outcome, err := s.failStoredTask(ctx, rec, fmt.Errorf("over the concurrent task limit at resume; start it again"))
@@ -639,6 +659,9 @@ func (s *MCPServer) resumeTask(ctx context.Context, rec TaskRecord, cfg resumeCo
 	if cfg.prepare != nil {
 		prepared, err := cfg.prepare(runCtx, rec)
 		if err != nil {
+			if s.resumeSkipLocal && errors.Is(err, ErrResumeLocal) {
+				return resumeSkipped, fmt.Errorf("resume context: %w", err)
+			}
 			return s.failStoredTask(ctx, rec, err)
 		}
 		runCtx = prepared
@@ -681,6 +704,12 @@ func (s *MCPServer) resumeTask(ctx context.Context, rec TaskRecord, cfg resumeCo
 
 	// The claim above is the only way in: a second claimant gets a conflict.
 	s.tasksMu.Lock()
+	if err := s.admitTask(ctx); err != nil {
+		// Refused (fenced) after the claim: the record is not run here. Its
+		// lease is not renewed, so another claim takes it once it ends.
+		s.tasksMu.Unlock()
+		return resumeSkipped, nil
+	}
 	s.activeTasks++
 	s.tasks[id] = entry
 	s.tasksMu.Unlock()
