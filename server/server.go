@@ -267,6 +267,8 @@ type MCPServer struct {
 	capabilitiesMu         sync.RWMutex
 	toolFiltersMu          sync.RWMutex
 	promptFiltersMu        sync.RWMutex
+	skillsMu               sync.RWMutex
+	skillFiltersMu         sync.RWMutex
 	tasksMu                sync.RWMutex
 	sessionToolsMu         sync.Mutex // Protects complete session tool read-modify-write operations.
 
@@ -291,6 +293,8 @@ type MCPServer struct {
 	promptHandlerMiddlewares   []PromptHandlerMiddleware
 	toolFilters                []ToolFilterFunc
 	promptFilters              []PromptFilterFunc
+	skills                     map[string]ServerSkill
+	skillFilters               []SkillFilterFunc
 	notificationHandlers       map[string]NotificationHandlerFunc
 	promptCompletionProvider   PromptCompletionProvider
 	resourceCompletionProvider ResourceCompletionProvider
@@ -1811,6 +1815,12 @@ func (s *MCPServer) handleListResources(
 		}
 	}
 
+	for _, skill := range s.visibleSkills(ctx) {
+		if _, taken := resourceMap[skill.URI]; !taken {
+			resourceMap[skill.URI] = skillMDResource(skill)
+		}
+	}
+
 	// Sort the resources by name, then URI
 	resourcesList := slices.SortedFunc(maps.Values(resourceMap), func(a, b mcp.Resource) int {
 		if c := cmp.Compare(a.Name, b.Name); c != 0 {
@@ -1913,6 +1923,10 @@ func (s *MCPServer) handleReadResource(
 	id any,
 	request mcp.ReadResourceRequest,
 ) (*mcp.ReadResourceResult, *requestError) {
+	if result, err, handled := s.readSkillFile(ctx, id, request.Params.URI); handled {
+		return result, err
+	}
+
 	s.resourcesMu.RLock()
 
 	// First check session-specific resources

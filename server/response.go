@@ -148,7 +148,9 @@ func methodReturnsCacheableResult(method mcp.MCPMethod) bool {
 		mcp.MethodResourcesList,
 		mcp.MethodResourcesTemplatesList,
 		mcp.MethodResourcesRead,
-		mcp.MethodServerDiscover:
+		mcp.MethodServerDiscover,
+		mcp.MethodSkillsList,
+		mcp.MethodSkillsGet:
 		return true
 	default:
 		return false
