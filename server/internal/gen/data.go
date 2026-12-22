@@ -223,6 +223,22 @@ var MCPRequestTypes = []MCPRequestType{
 		HandlerFunc:       "handleCancelTask",
 		RequiresExtension: "mcp.ExtensionTasks",
 	}, {
+		MethodName:     "MethodSkillsList",
+		ParamType:      "ListSkillsRequest",
+		ResultType:     "ListSkillsResult",
+		GroupName:      "Skills",
+		HookName:       "ListSkills",
+		UnmarshalError: "invalid list skills request",
+		HandlerFunc:    "handleListSkills",
+	}, {
+		MethodName:     "MethodSkillsGet",
+		ParamType:      "GetSkillRequest",
+		ResultType:     "GetSkillResult",
+		GroupName:      "Skills",
+		HookName:       "GetSkill",
+		UnmarshalError: "invalid get skill request",
+		HandlerFunc:    "handleGetSkill",
+	}, {
 		MethodName:     "MethodCompletionComplete",
 		ParamType:      "CompleteRequest",
 		ResultType:     "CompleteResult",

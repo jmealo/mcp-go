@@ -128,6 +128,12 @@ type OnAfterTaskResultFunc func(ctx context.Context, id any, message *mcp.TaskRe
 type OnBeforeCancelTaskFunc func(ctx context.Context, id any, message *mcp.CancelTaskRequest)
 type OnAfterCancelTaskFunc func(ctx context.Context, id any, message *mcp.CancelTaskRequest, result *mcp.CancelTaskResult)
 
+type OnBeforeListSkillsFunc func(ctx context.Context, id any, message *mcp.ListSkillsRequest)
+type OnAfterListSkillsFunc func(ctx context.Context, id any, message *mcp.ListSkillsRequest, result *mcp.ListSkillsResult)
+
+type OnBeforeGetSkillFunc func(ctx context.Context, id any, message *mcp.GetSkillRequest)
+type OnAfterGetSkillFunc func(ctx context.Context, id any, message *mcp.GetSkillRequest, result *mcp.GetSkillResult)
+
 type OnBeforeCompleteFunc func(ctx context.Context, id any, message *mcp.CompleteRequest)
 type OnAfterCompleteFunc func(ctx context.Context, id any, message *mcp.CompleteRequest, result *mcp.CompleteResult)
 
@@ -210,6 +216,10 @@ type Hooks struct {
 	OnAfterTaskResult             []OnAfterTaskResultFunc
 	OnBeforeCancelTask            []OnBeforeCancelTaskFunc
 	OnAfterCancelTask             []OnAfterCancelTaskFunc
+	OnBeforeListSkills            []OnBeforeListSkillsFunc
+	OnAfterListSkills             []OnAfterListSkillsFunc
+	OnBeforeGetSkill              []OnBeforeGetSkillFunc
+	OnAfterGetSkill               []OnAfterGetSkillFunc
 	OnBeforeComplete              []OnBeforeCompleteFunc
 	OnAfterComplete               []OnAfterCompleteFunc
 }
@@ -864,6 +874,60 @@ func (c *Hooks) afterCancelTask(ctx context.Context, id any, message *mcp.Cancel
 		return
 	}
 	for _, hook := range c.OnAfterCancelTask {
+		hook(ctx, id, message, result)
+	}
+}
+func (c *Hooks) AddBeforeListSkills(hook OnBeforeListSkillsFunc) {
+	c.OnBeforeListSkills = append(c.OnBeforeListSkills, hook)
+}
+
+func (c *Hooks) AddAfterListSkills(hook OnAfterListSkillsFunc) {
+	c.OnAfterListSkills = append(c.OnAfterListSkills, hook)
+}
+
+func (c *Hooks) beforeListSkills(ctx context.Context, id any, message *mcp.ListSkillsRequest) {
+	c.beforeAny(ctx, id, mcp.MethodSkillsList, message)
+	if c == nil {
+		return
+	}
+	for _, hook := range c.OnBeforeListSkills {
+		hook(ctx, id, message)
+	}
+}
+
+func (c *Hooks) afterListSkills(ctx context.Context, id any, message *mcp.ListSkillsRequest, result *mcp.ListSkillsResult) {
+	c.onSuccess(ctx, id, mcp.MethodSkillsList, message, result)
+	if c == nil {
+		return
+	}
+	for _, hook := range c.OnAfterListSkills {
+		hook(ctx, id, message, result)
+	}
+}
+func (c *Hooks) AddBeforeGetSkill(hook OnBeforeGetSkillFunc) {
+	c.OnBeforeGetSkill = append(c.OnBeforeGetSkill, hook)
+}
+
+func (c *Hooks) AddAfterGetSkill(hook OnAfterGetSkillFunc) {
+	c.OnAfterGetSkill = append(c.OnAfterGetSkill, hook)
+}
+
+func (c *Hooks) beforeGetSkill(ctx context.Context, id any, message *mcp.GetSkillRequest) {
+	c.beforeAny(ctx, id, mcp.MethodSkillsGet, message)
+	if c == nil {
+		return
+	}
+	for _, hook := range c.OnBeforeGetSkill {
+		hook(ctx, id, message)
+	}
+}
+
+func (c *Hooks) afterGetSkill(ctx context.Context, id any, message *mcp.GetSkillRequest, result *mcp.GetSkillResult) {
+	c.onSuccess(ctx, id, mcp.MethodSkillsGet, message, result)
+	if c == nil {
+		return
+	}
+	for _, hook := range c.OnAfterGetSkill {
 		hook(ctx, id, message, result)
 	}
 }
