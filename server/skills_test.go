@@ -27,6 +27,12 @@ func skillTestFS() fstest.MapFS {
 		"skills/no-md/notes.md":        {Data: []byte("x")},
 		"skills/no-fm/SKILL.md":        {Data: []byte("# no frontmatter\n")},
 		"skills/open-fm/SKILL.md":      {Data: []byte("---\nname: open-fm\ndescription: x\n")},
+		"skills/int-key/SKILL.md":      {Data: []byte("---\nname: int-key\ndescription: x\nmetadata:\n  1: one\n---\n")},
+		"skills/date/SKILL.md":         {Data: []byte("---\nname: date\ndescription: x\nupdated: 2026-12-21\n---\n")},
+		"skills/anchor/SKILL.md":       {Data: []byte("---\nname: anchor\ndescription: &d x\nsummary: *d\n---\n")},
+		"skills/merge/SKILL.md":        {Data: []byte("---\nname: merge\ndescription: x\nmetadata:\n  <<: {a: b}\n---\n")},
+		"skills/custom-tag/SKILL.md":   {Data: []byte("---\nname: custom-tag\ndescription: !thing x\n---\n")},
+		"skills/quoted/SKILL.md":       {Data: []byte("---\nname: quoted\ndescription: x\nupdated: \"2026-12-21\"\nmetadata:\n  \"1\": one\n  n: 3\n  ok: true\n---\n")},
 	}
 }
 
@@ -69,11 +75,16 @@ func TestNewSkillFromFS_ManifestMatchesServedBytes(t *testing.T) {
 
 func TestNewSkillFromFS_Rejects(t *testing.T) {
 	for dir, reason := range map[string]string{
-		"skills/bad-name": "frontmatter name differs from the folder",
-		"skills/no-md":    "no SKILL.md",
-		"skills/no-fm":    "no frontmatter",
-		"skills/open-fm":  "frontmatter never closed",
-		"skills/missing":  "directory does not exist",
+		"skills/bad-name":   "frontmatter name differs from the folder",
+		"skills/no-md":      "no SKILL.md",
+		"skills/no-fm":      "no frontmatter",
+		"skills/open-fm":    "frontmatter never closed",
+		"skills/missing":    "directory does not exist",
+		"skills/int-key":    "a non-string key cannot be sent as JSON",
+		"skills/date":       "an unquoted date becomes a timestamp",
+		"skills/anchor":     "anchors and aliases",
+		"skills/merge":      "merge keys",
+		"skills/custom-tag": "custom YAML tags",
 	} {
 		_, err := NewSkillFromFS(skillTestFS(), dir)
 		assert.Error(t, err, reason)
@@ -281,4 +292,34 @@ func TestSkills_AddSkillsReplacesSameURI(t *testing.T) {
 	require.Nil(t, reqErr)
 	assert.Equal(t, "Updated", got.Skill.Description())
 	assert.Len(t, got.Skill.Resources.Files, 1)
+}
+
+func TestNewSkillFromFS_QuotedValuesKeepTheirText(t *testing.T) {
+	entry := mustSkill(t, "skills/quoted").Entry()
+	assert.Equal(t, "2026-12-21", entry.Frontmatter["updated"])
+	assert.Equal(t, map[string]any{"1": "one", "n": 3, "ok": true}, entry.Frontmatter["metadata"])
+}
+
+func TestSkills_SkillMDListedInResources(t *testing.T) {
+	srv := skillsServer(t, WithSkillFilter(hideSQLFromReaders))
+	srv.AddResource(mcp.NewResource("docs://readme", "readme"),
+		func(context.Context, mcp.ReadResourceRequest) ([]mcp.ResourceContents, error) { return nil, nil })
+
+	list, reqErr := srv.handleListResources(t.Context(), 1, mcp.ListResourcesRequest{})
+	require.Nil(t, reqErr)
+	byURI := map[string]mcp.Resource{}
+	for _, r := range list.Resources {
+		byURI[r.URI] = r
+	}
+	assert.Contains(t, byURI, "docs://readme")
+	assert.Equal(t, mcp.Resource{
+		URI: "skill://pdf/SKILL.md", Name: "pdf", Description: "Fill PDF forms", MIMEType: "text/markdown",
+	}, byURI["skill://pdf/SKILL.md"])
+	assert.NotContains(t, byURI, "skill://sql/SKILL.md", "a hidden skill must not be listed")
+	assert.NotContains(t, byURI, "skill://pdf/templates/form.md", "only SKILL.md is listed")
+
+	admin := context.WithValue(t.Context(), roleKey{}, "admin")
+	list, reqErr = srv.handleListResources(admin, 2, mcp.ListResourcesRequest{})
+	require.Nil(t, reqErr)
+	assert.Len(t, list.Resources, 3)
 }

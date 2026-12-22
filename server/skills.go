@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -111,7 +112,21 @@ func NewSkillFromFS(fsys fs.FS, dir string) (ServerSkill, error) {
 	if err := skill.entry.Validate(); err != nil {
 		return ServerSkill{}, fmt.Errorf("skill %s: %w", dir, err)
 	}
+	if _, err := json.Marshal(skill.entry); err != nil {
+		return ServerSkill{}, fmt.Errorf("skill %s: entry is not valid JSON: %w", dir, err)
+	}
 	return skill, nil
+}
+
+// skillMDResource is the resources/list entry for a skill's SKILL.md, named
+// and described as its frontmatter is.
+func skillMDResource(skill mcp.Skill) mcp.Resource {
+	return mcp.Resource{
+		URI:         skill.URI,
+		Name:        skill.Name(),
+		Description: skill.Description(),
+		MIMEType:    "text/markdown",
+	}
 }
 
 // parseSkillFrontmatter returns the YAML frontmatter that opens a SKILL.md,
@@ -130,14 +145,49 @@ func parseSkillFrontmatter(data []byte) (map[string]any, error) {
 	} else {
 		return nil, errors.New("frontmatter has no closing --- line")
 	}
+	var doc yaml.Node
+	if err := yaml.Unmarshal(block, &doc); err != nil {
+		return nil, fmt.Errorf("frontmatter: %w", err)
+	}
+	if err := checkFrontmatterNode(&doc); err != nil {
+		return nil, fmt.Errorf("frontmatter: %w", err)
+	}
 	var frontmatter map[string]any
-	if err := yaml.Unmarshal(block, &frontmatter); err != nil {
+	if err := doc.Decode(&frontmatter); err != nil {
 		return nil, fmt.Errorf("frontmatter: %w", err)
 	}
 	if frontmatter == nil {
 		return nil, errors.New("frontmatter is empty")
 	}
 	return frontmatter, nil
+}
+
+// frontmatterTags are the YAML types that keep their value when a client
+// parses SKILL.md and compares it with the entry's JSON frontmatter.
+var frontmatterTags = map[string]bool{
+	"!!str": true, "!!int": true, "!!float": true, "!!bool": true, "!!null": true,
+	"!!map": true, "!!seq": true,
+}
+
+// checkFrontmatterNode rejects YAML whose JSON form would differ from what a
+// client reads in SKILL.md: anchors and aliases, merge keys, non-string keys,
+// and values YAML retypes, such as unquoted timestamps.
+func checkFrontmatterNode(n *yaml.Node) error {
+	if n.Kind == yaml.AliasNode || n.Anchor != "" {
+		return fmt.Errorf("line %d: anchors and aliases are not allowed", n.Line)
+	}
+	if n.Kind != yaml.DocumentNode && !frontmatterTags[n.Tag] {
+		return fmt.Errorf("line %d: value %q has YAML type %s; quote it", n.Line, n.Value, n.Tag)
+	}
+	for i, child := range n.Content {
+		if n.Kind == yaml.MappingNode && i%2 == 0 && child.Tag != "!!str" {
+			return fmt.Errorf("line %d: key %q must be a string; quote it", child.Line, child.Value)
+		}
+		if err := checkFrontmatterNode(child); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // AddSkills serves the given skills, replacing any served skill with the same

@@ -1815,6 +1815,12 @@ func (s *MCPServer) handleListResources(
 		}
 	}
 
+	for _, skill := range s.visibleSkills(ctx) {
+		if _, taken := resourceMap[skill.URI]; !taken {
+			resourceMap[skill.URI] = skillMDResource(skill)
+		}
+	}
+
 	// Sort the resources by name, then URI
 	resourcesList := slices.SortedFunc(maps.Values(resourceMap), func(a, b mcp.Resource) int {
 		if c := cmp.Compare(a.Name, b.Name); c != 0 {
