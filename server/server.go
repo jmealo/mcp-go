@@ -3845,7 +3845,9 @@ func (s *MCPServer) listTasks(ctx context.Context) ([]mcp.Task, error) {
 		}
 		var tasks []mcp.Task
 		for _, rec := range recs {
-			if rec.Modern == modern {
+			// ListBySession also returns tasks without a session, which
+			// getTaskEntry hides from a session.
+			if rec.Modern == modern && rec.SessionID == sessionID {
 				tasks = append(tasks, rec.Task)
 			}
 		}

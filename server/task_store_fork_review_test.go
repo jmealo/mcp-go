@@ -1,0 +1,109 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/mark3labs/mcp-go/mcp"
+)
+
+// lostReplyStore commits one resume-state write and then reports an error, as
+// a database does when its reply is lost after the commit.
+type lostReplyStore struct {
+	TaskStore
+	lost atomic.Bool
+}
+
+func (l *lostReplyStore) Update(ctx context.Context, rec TaskRecord) (TaskRecord, error) {
+	stored, err := l.TaskStore.Update(ctx, rec)
+	if err == nil && len(rec.ResumeState) > 0 && l.lost.CompareAndSwap(false, true) {
+		return TaskRecord{}, errors.New("connection reset after commit")
+	}
+	return stored, err
+}
+
+func TestTaskStore_OwnCommittedWriteIsNotOwnershipLoss(t *testing.T) {
+	store := &lostReplyStore{TaskStore: NewMemoryTaskStore(nil)}
+	var ownershipLost atomic.Int64
+	s := NewMCPServer("t", "1", WithTaskCapabilities(true, true, true), WithTaskStore(store),
+		WithOwnershipLostHook(func(string) { ownershipLost.Add(1) }))
+	t.Cleanup(s.StopTaskStore)
+	saveErr := make(chan error, 1)
+	s.AddTool(taskTool("work"), func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		saveErr <- SetTaskResumeState(ctx, json.RawMessage(`"step-1"`))
+		return mcp.NewToolResultText("kept"), nil
+	})
+	id := startLegacyTask(t, s, "work")
+	require.Error(t, <-saveErr, "the store reported the committed write as failed")
+
+	rec := waitStored(t, store, id, func(r TaskRecord) bool { return r.Task.Status.IsTerminal() })
+	assert.Equal(t, mcp.TaskStatusCompleted, rec.Task.Status)
+	assert.Contains(t, string(rec.Result), "kept")
+	assert.JSONEq(t, `"step-1"`, string(rec.ResumeState))
+	assert.Zero(t, ownershipLost.Load())
+}
+
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+func TestTaskStore_StopLogsUnsavedOutcome(t *testing.T) {
+	store := newGatedStore()
+	logs := &syncBuffer{}
+	s := durableServer(store)
+	s.requestLogger = slog.New(slog.NewTextHandler(logs, nil))
+	s.AddTool(taskTool("work"), func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return mcp.NewToolResultText("unsaved"), nil
+	})
+	id := startLegacyTask(t, s, "work")
+	<-store.attempts
+	s.StopTaskStore()
+	assert.Eventually(t, func() bool {
+		return bytes.Contains([]byte(logs.String()), []byte("outcome not saved before shutdown"))
+	}, 5*time.Second, 5*time.Millisecond, logs.String())
+	assert.Contains(t, logs.String(), id)
+}
+
+func TestTaskStore_ListKeepsSessionsApart(t *testing.T) {
+	store := NewMemoryTaskStore(nil)
+	s := durableServer(store)
+	for id, session := range map[string]string{"mine": "sess-1", "other": "sess-2", "none": ""} {
+		task := mcp.NewTask(id)
+		_, err := store.Create(t.Context(), TaskRecord{Task: task, SessionID: session, ToolName: "work"})
+		require.NoError(t, err)
+	}
+	list := func(ctx context.Context) []string {
+		tasks, err := s.listTasks(ctx)
+		require.NoError(t, err)
+		var ids []string
+		for _, task := range tasks {
+			ids = append(ids, task.TaskId)
+		}
+		return ids
+	}
+	assert.Equal(t, []string{"none"}, list(t.Context()), "no session sees only tasks without one")
+	assert.Equal(t, []string{"mine"}, list(s.WithContext(t.Context(), &fakeSession{sessionID: "sess-1"})))
+}
