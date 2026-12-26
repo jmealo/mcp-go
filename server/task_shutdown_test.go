@@ -382,7 +382,7 @@ func TestStreamableHTTPShutdownKeepsStoredTasks(t *testing.T) {
 
 			require.NoError(t, httpServer.Shutdown(t.Context()))
 			require.Never(t, func() bool {
-				rec, err := store.Get(context.Background(), id)
+				rec, err := store.Get(t.Context(), id)
 				return err != nil || rec.Task.Status.IsTerminal()
 			}, 200*time.Millisecond, 10*time.Millisecond, "shutdown ended a stored task")
 
