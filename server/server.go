@@ -2,12 +2,14 @@
 package server
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"log/slog"
 	"maps"
 	"slices"
@@ -45,6 +47,7 @@ type resourceTemplateEntry struct {
 type taskEntry struct {
 	task       mcp.Task
 	sessionID  string
+	stdioOwner *stdioListener     // The session ID alone is reused across Listen calls.
 	toolName   string             // Name of the tool that created this task
 	createdAt  time.Time          // When the task was created (for metrics)
 	modernTask bool               // Whether the task was created by a modern (SEP-2663) request
@@ -206,6 +209,31 @@ func (e *UnparsableMessageError) GetMethod() mcp.MCPMethod {
 	return e.method
 }
 
+// paramsErrorCode returns the JSON-RPC error code for a request whose
+// params failed to decode into the method's parameter type. A params value
+// that is not an object or array at all (a string, a number, a boolean) is
+// not a valid Request object, so it keeps INVALID_REQUEST. Any other decode
+// failure — an object or array whose contents do not fit the parameter
+// type — is INVALID_PARAMS: by the time the typed request is unmarshalled,
+// jsonrpc, id and method have already been parsed, so only the params can
+// be at fault.
+func paramsErrorCode(message json.RawMessage) int {
+	var envelope struct {
+		Params json.RawMessage `json:"params"`
+	}
+	if err := json.Unmarshal(message, &envelope); err != nil {
+		return mcp.INVALID_REQUEST
+	}
+	params := strings.TrimSpace(string(envelope.Params))
+	if len(params) == 0 {
+		return mcp.INVALID_REQUEST
+	}
+	if params[0] == '{' || params[0] == '[' {
+		return mcp.INVALID_PARAMS
+	}
+	return mcp.INVALID_REQUEST
+}
+
 // RequestError is an error that can be converted to a JSON-RPC error.
 // Implements Unwrap() to allow inspecting the error chain.
 type requestError struct {
@@ -305,6 +333,9 @@ type MCPServer struct {
 	// schema. Keyed like tools and taskTools and kept in step with them under
 	// toolsMu; session tools are not cached here.
 	toolHeaderBindings map[string][]mcp.ParamHeaderBinding
+	// toolNames is the sorted union of tools and taskTools, built lazily and
+	// invalidated under toolsMu. Session tools and filter results are never cached.
+	toolNames []toolName
 	// allowServerInitiatedRequests keeps RequestSampling, RequestElicitation,
 	// and RequestRoots usable against clients speaking protocol version
 	// 2026-07-28 or later. See WithLegacyServerInitiatedRequests.
@@ -339,9 +370,12 @@ type MCPServer struct {
 	outputValidator              *outputSchemaValidator
 	strictInputSchemaDefault     bool
 	tracer                       tracing.Tracer
+	semConvSpanNames             bool
 	propagator                   tracing.Propagator
 	metaPropagator               tracing.MetaPropagator
 	requestLogger                *slog.Logger
+	// rateLimit, when set by WithRateLimit, admits tools/call requests.
+	rateLimit *rateLimitStore
 }
 
 // WithCacheHints sets the default SEP-2549 caching hints advertised on
@@ -929,6 +963,21 @@ func NewMCPServer(
 	return s
 }
 
+// Close releases background resources owned by the server. It currently stops
+// the rate-limit reaper installed by [WithRateLimit], so a server that is no
+// longer used does not keep a goroutine alive waiting for buckets to refill.
+//
+// Close is idempotent and does not wait for in-flight calls. It evicts no
+// bucket: refill-aware eviction is left as it is, so closing cannot restore
+// spent quota early. Calls that still arrive are still limited, but their
+// keys are no longer reaped, so a server should not be used after Close.
+func (s *MCPServer) Close() error {
+	if s.rateLimit != nil {
+		s.rateLimit.close()
+	}
+	return nil
+}
+
 // GenerateInProcessSessionID generates a unique session ID for inprocess clients
 func (s *MCPServer) GenerateInProcessSessionID() string {
 	return GenerateInProcessSessionID()
@@ -1265,6 +1314,7 @@ func (s *MCPServer) AddTools(tools ...ServerTool) {
 		staged[name] = entry
 	}
 	maps.Copy(s.tools, staged)
+	s.toolNames = nil
 	for name, entry := range staged {
 		s.toolHeaderBindings[name] = mcp.ExtractParamHeaderBindings(&entry.Tool)
 	}
@@ -1298,6 +1348,7 @@ func (s *MCPServer) AddTaskTools(taskTools ...ServerTaskTool) {
 		staged[name] = entry
 	}
 	maps.Copy(s.taskTools, staged)
+	s.toolNames = nil
 	for name, entry := range staged {
 		s.toolHeaderBindings[name] = mcp.ExtractParamHeaderBindings(&entry.Tool)
 	}
@@ -1334,6 +1385,7 @@ func (s *MCPServer) SetTools(tools ...ServerTool) {
 		delete(s.toolHeaderBindings, name)
 	}
 	s.tools = newTools
+	s.toolNames = nil
 	for name, entry := range newTools {
 		s.toolHeaderBindings[name] = mcp.ExtractParamHeaderBindings(&entry.Tool)
 	}
@@ -1382,6 +1434,7 @@ func (s *MCPServer) DeleteTools(names ...string) {
 	for _, name := range names {
 		if _, ok := s.tools[name]; ok {
 			delete(s.tools, name)
+			s.toolNames = nil
 			delete(s.toolHeaderBindings, name)
 			exists = true
 		}
@@ -1979,11 +2032,16 @@ func (s *MCPServer) handleReadResource(
 	var matchedHandler ResourceTemplateHandlerFunc
 	var matched bool
 
-	// First check session templates if available
+	// First check session templates if available. A session stores its
+	// templates in a map, which keeps no registration order, so candidates
+	// are tried in order of their URI template string. That keeps the winner
+	// stable across requests instead of following Go's randomized map
+	// iteration order.
 	if session != nil {
 		if sessionWithTemplates, ok := session.(SessionWithResourceTemplates); ok {
 			sessionTemplates := sessionWithTemplates.GetSessionResourceTemplates()
-			for _, serverTemplate := range sessionTemplates {
+			for _, key := range slices.Sorted(maps.Keys(sessionTemplates)) {
+				serverTemplate := sessionTemplates[key]
 				if !hasURITemplate(serverTemplate.Template.URITemplate) {
 					continue
 				}
@@ -2199,6 +2257,7 @@ func (s *MCPServer) handleGetPrompt(
 			err:  fmt.Errorf("prompt '%s' not found: %w", request.Params.Name, ErrPromptNotFound),
 		}
 	}
+	s.nameMessageSpan(ctx, mcp.MethodPromptsGet, request.Params.Name)
 
 	finalHandler := handler
 
@@ -2251,85 +2310,91 @@ func (s *MCPServer) handleGetPrompt(
 	return result, nil
 }
 
-// filteredTools builds the full tool candidate set (global + task + session)
-// and applies all registered tool filters. This is the single source of truth
-// for which tools are visible in a given context, used by both handleListTools
-// and handleToolCall to guarantee consistent behavior.
-func (s *MCPServer) filteredTools(ctx context.Context) []mcp.Tool {
-	// Get the base tools from the server (both regular and task tools)
+// toolName lets listByPagination select names before copying tool definitions.
+type toolName string
+
+func (n toolName) GetName() string { return string(n) }
+
+// globalTools reads the index and definitions under the same lock so a registry
+// change cannot leave a page pointing at a missing tool.
+func (s *MCPServer) globalTools(ctx context.Context, cursor mcp.Cursor, paginate bool) ([]mcp.Tool, mcp.Cursor, error) {
 	s.toolsMu.RLock()
-	tools := make([]mcp.Tool, 0, len(s.tools)+len(s.taskTools))
-
-	// Get all tool names for consistent ordering
-	toolNames := make([]string, 0, len(s.tools)+len(s.taskTools))
-	for name := range s.tools {
-		toolNames = append(toolNames, name)
-	}
-	for name := range s.taskTools {
-		toolNames = append(toolNames, name)
-	}
-
-	// Sort the tool names for consistent ordering
-	sort.Strings(toolNames)
-
-	// Add tools in sorted order
-	for _, name := range toolNames {
-		if tool, ok := s.tools[name]; ok {
-			tools = append(tools, tool.Tool)
-		} else if taskTool, ok := s.taskTools[name]; ok {
-			tools = append(tools, taskTool.Tool)
-		}
-	}
-	s.toolsMu.RUnlock()
-
-	// Check if there are session-specific tools
-	session := ClientSessionFromContext(ctx)
-	if session != nil {
-		if sessionWithTools, ok := session.(SessionWithTools); ok {
-			if sessionTools := sessionWithTools.GetSessionTools(); sessionTools != nil {
-				// Override or add session-specific tools
-				// We need to create a map first to merge the tools properly
-				toolMap := make(map[string]mcp.Tool)
-
-				// Add global tools first
-				for _, tool := range tools {
-					toolMap[tool.Name] = tool
-				}
-
-				// Then override with session-specific tools
-				for name, serverTool := range sessionTools {
-					toolMap[name] = serverTool.Tool
-				}
-
-				// Convert back to slice
-				tools = make([]mcp.Tool, 0, len(toolMap))
-				for _, tool := range toolMap {
-					tools = append(tools, tool)
-				}
-
-				// Sort again to maintain consistent ordering
-				sort.Slice(tools, func(i, j int) bool {
-					return tools[i].Name < tools[j].Name
-				})
+	if s.toolNames != nil {
+		defer s.toolsMu.RUnlock()
+	} else {
+		s.toolsMu.RUnlock()
+		s.toolsMu.Lock()
+		defer s.toolsMu.Unlock()
+		if s.toolNames == nil {
+			names := make([]toolName, 0, len(s.tools)+len(s.taskTools))
+			for name := range s.tools {
+				names = append(names, toolName(name))
 			}
+			for name := range s.taskTools {
+				names = append(names, toolName(name))
+			}
+			slices.Sort(names)
+			s.toolNames = names
 		}
 	}
 
-	// Apply tool filters if any are defined
+	names := s.toolNames
+	var next mcp.Cursor
+	if paginate {
+		var err error
+		names, next, err = listByPagination(ctx, s, cursor, names)
+		if err != nil {
+			return nil, "", err
+		}
+	}
+	tools := make([]mcp.Tool, len(names))
+	for i, name := range names {
+		if entry, ok := s.tools[string(name)]; ok {
+			tools[i] = entry.Tool
+		} else {
+			tools[i] = s.taskTools[string(name)].Tool
+		}
+	}
+	return tools, next, nil
+}
+
+func (s *MCPServer) listToolsPage(ctx context.Context, cursor mcp.Cursor) ([]mcp.Tool, mcp.Cursor, error) {
+	var overrides map[string]ServerTool
+	if session, ok := ClientSessionFromContext(ctx).(SessionWithTools); ok {
+		overrides = session.GetSessionTools()
+	}
 	s.toolFiltersMu.RLock()
-	if len(s.toolFilters) > 0 {
-		for _, filter := range s.toolFilters {
+	filters := slices.Clone(s.toolFilters)
+	s.toolFiltersMu.RUnlock()
+
+	// Session overrides and filters can change page boundaries. In that case
+	// filters must still see the full, sorted set before pagination.
+	direct := len(overrides) == 0 && len(filters) == 0
+	tools, next, err := s.globalTools(ctx, cursor, direct)
+	if direct || err != nil {
+		return tools, next, err
+	}
+
+	byName := func(a, b mcp.Tool) int { return cmp.Compare(a.Name, b.Name) }
+	if len(overrides) > 0 {
+		merged := make(map[string]mcp.Tool, len(tools)+len(overrides))
+		for _, tool := range tools {
+			merged[tool.Name] = tool
+		}
+		for name, entry := range overrides {
+			merged[name] = entry.Tool
+		}
+		tools = slices.AppendSeq(tools[:0], maps.Values(merged))
+		slices.SortFunc(tools, byName)
+	}
+	if len(filters) > 0 {
+		for _, filter := range filters {
 			tools = filter(ctx, tools)
 		}
+		// Filters may reorder their input. Cursor lookup uses binary search.
+		slices.SortFunc(tools, byName)
 	}
-	s.toolFiltersMu.RUnlock()
-	// Filters may reorder their inputs, but list pagination uses binary search
-	// over tools sorted by name.
-	sort.Slice(tools, func(i, j int) bool {
-		return tools[i].Name < tools[j].Name
-	})
-
-	return tools
+	return listByPagination(ctx, s, cursor, tools)
 }
 
 func (s *MCPServer) passesToolFilters(ctx context.Context, tool mcp.Tool) bool {
@@ -2360,15 +2425,7 @@ func (s *MCPServer) handleListTools(
 	id any,
 	request mcp.ListToolsRequest,
 ) (*mcp.ListToolsResult, *requestError) {
-	tools := s.filteredTools(ctx)
-
-	// Apply pagination
-	toolsToReturn, nextCursor, err := listByPagination(
-		ctx,
-		s,
-		request.Params.Cursor,
-		tools,
-	)
+	toolsToReturn, nextCursor, err := s.listToolsPage(ctx, request.Params.Cursor)
 	if err != nil {
 		return nil, &requestError{
 			id:   id,
@@ -2396,10 +2453,21 @@ func (s *MCPServer) handleToolCall(
 		tracing.String(attrToolName, request.Params.Name),
 	)
 
+	// Admit before lookup and before task-augmented execution so a denial is
+	// a JSON-RPC error on tools/call and does not create a task. Tool handler
+	// middleware runs too late for that on the task path.
+	release, err := s.admitToolCall(ctx, request)
+	if err != nil {
+		return nil, handlerError(ctx, id, err)
+	}
+	if release != nil {
+		defer release()
+	}
+
 	// First check session-specific tools
 	var tool ServerTool
 	var ok bool
-	var taskToolOnly bool
+	var taskTool *ServerTaskTool
 
 	session := ClientSessionFromContext(ctx)
 	if session != nil {
@@ -2420,15 +2488,10 @@ func (s *MCPServer) handleToolCall(
 		tool, ok = s.tools[request.Params.Name]
 		// If not in regular tools, check task tools
 		if !ok {
-			if taskTool, taskOk := s.taskTools[request.Params.Name]; taskOk {
-				// Convert ServerTaskTool to ServerTool for validation
-				// The tool metadata is the same, we just need it for checking task support
-				tool = ServerTool{
-					Tool:    taskTool.Tool,
-					Handler: nil, // Handler will be used from taskTool in handleTaskAugmentedToolCall
-				}
+			if resolved, found := s.taskTools[request.Params.Name]; found {
+				taskTool = &resolved
+				tool.Tool = resolved.Tool
 				ok = true
-				taskToolOnly = true
 			}
 		}
 		s.toolsMu.RUnlock()
@@ -2452,6 +2515,7 @@ func (s *MCPServer) handleToolCall(
 			err:  fmt.Errorf("tool '%s' not found: %w", request.Params.Name, ErrToolNotFound),
 		}
 	}
+	s.nameMessageSpan(ctx, mcp.MethodToolsCall, request.Params.Name)
 
 	// Validate task support requirements
 	clientDeclaredExtension := false
@@ -2464,7 +2528,7 @@ func (s *MCPServer) handleToolCall(
 		_, serverDeclaredExtension = s.capabilities.extensions[mcp.ExtensionTasks]
 		s.capabilitiesMu.RUnlock()
 
-		requiresTask := taskToolOnly ||
+		requiresTask := taskTool != nil ||
 			(tool.Tool.Execution != nil && tool.Tool.Execution.TaskSupport == mcp.TaskSupportRequired)
 		if requiresTask && !serverDeclaredExtension {
 			return nil, &requestError{
@@ -2523,7 +2587,7 @@ func (s *MCPServer) handleToolCall(
 	// Task-only tools (AddTaskTool) must always go through the task path.
 	// On modern protocol with the extension negotiated, or legacy with task param set.
 	// Otherwise fall through to the error below.
-	if taskToolOnly {
+	if taskTool != nil {
 		if info := RequestProtocolInfoFromContext(ctx); info != nil && info.Modern {
 			shouldExecuteAsTask = clientDeclaredExtension && serverDeclaredExtension
 		} else if request.Params.Task != nil {
@@ -2533,10 +2597,10 @@ func (s *MCPServer) handleToolCall(
 
 	if shouldExecuteAsTask {
 		// Route to task-augmented execution handler
-		return s.handleTaskAugmentedToolCall(ctx, id, request)
+		return s.handleTaskAugmentedToolCall(ctx, id, request, tool, taskTool)
 	}
 
-	if taskToolOnly {
+	if taskTool != nil {
 		// A task-only tool cannot run synchronously. For a modern client that
 		// has not declared the tasks extension, the request cannot be served
 		// without returning a CreateTaskResult, so SEP-2663 requires
@@ -2633,52 +2697,16 @@ func (s *MCPServer) handleTaskAugmentedToolCall(
 	ctx context.Context,
 	id any,
 	request mcp.CallToolRequest,
+	regularTool ServerTool,
+	taskTool *ServerTaskTool,
 ) (*mcp.CreateTaskResult, *requestError) {
-	// Look up the tool - check both taskTools and regular tools
-	s.toolsMu.RLock()
-	taskTool, isTaskTool := s.taskTools[request.Params.Name]
-	regularTool, isRegularTool := s.tools[request.Params.Name]
-	s.toolsMu.RUnlock()
-
-	// A session's own tool takes precedence over the server's, as it does in
-	// handleToolCall, which routed this call here after finding it there.
-	if session := ClientSessionFromContext(ctx); session != nil {
-		if sessionWithTools, ok := session.(SessionWithTools); ok {
-			if sessionTool, ok := sessionWithTools.GetSessionTools()[request.Params.Name]; ok {
-				regularTool, isRegularTool = sessionTool, true
-				isTaskTool = false
-			}
-		}
-	}
-
-	// Determine which tool to use and validate task support
-	var toolToUse ServerTaskTool
-	var hasTaskHandler bool
-
-	if isTaskTool {
-		// Tool is registered as a task tool
-		toolToUse = taskTool
-		hasTaskHandler = true
-	} else if isRegularTool {
-		// Tool is a regular tool with task support
-		// Validate that it actually supports task augmentation
-		if regularTool.Tool.Execution == nil ||
-			(regularTool.Tool.Execution.TaskSupport != mcp.TaskSupportOptional &&
-				regularTool.Tool.Execution.TaskSupport != mcp.TaskSupportRequired) {
-			return nil, &requestError{
-				id:   id,
-				code: mcp.METHOD_NOT_FOUND,
-				err:  fmt.Errorf("tool '%s' does not support task augmentation", request.Params.Name),
-			}
-		}
-
-		hasTaskHandler = false
-	} else {
-		// Tool not found in either map
+	if taskTool == nil && (regularTool.Tool.Execution == nil ||
+		(regularTool.Tool.Execution.TaskSupport != mcp.TaskSupportOptional &&
+			regularTool.Tool.Execution.TaskSupport != mcp.TaskSupportRequired)) {
 		return nil, &requestError{
 			id:   id,
-			code: mcp.INVALID_PARAMS,
-			err:  fmt.Errorf("tool '%s' not found", request.Params.Name),
+			code: mcp.METHOD_NOT_FOUND,
+			err:  fmt.Errorf("tool '%s' does not support task augmentation", request.Params.Name),
 		}
 	}
 
@@ -2723,8 +2751,8 @@ func (s *MCPServer) handleTaskAugmentedToolCall(
 	// the request context with the per-request cancel stripped
 	// (context.WithoutCancel), so it outlives the originating request; it is
 	// cancelled only by tasks/cancel or TTL expiry, not by request return.
-	if hasTaskHandler {
-		go s.executeTaskTool(ctx, entry, toolToUse, request)
+	if taskTool != nil {
+		go s.executeTaskTool(ctx, entry, *taskTool, request)
 	} else {
 		// Execute regular tool wrapped as a task
 		go s.executeRegularToolAsTask(ctx, entry, regularTool, request)
@@ -2743,9 +2771,53 @@ func (s *MCPServer) handleTaskAugmentedToolCall(
 // newDetachedTaskContext returns the context a task runs under. It keeps the
 // values of ctx but not its cancellation: ctx belongs to the tools/call request,
 // which ends as soon as the CreateTaskResult is returned. The task is cancelled
-// only through the returned cancel func, which tasks/cancel and TTL expiry call.
+// only through the returned cancel func, which tasks/cancel, TTL expiry and the
+// shutdown of the transport that started the task call.
 func newDetachedTaskContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithCancel(context.WithoutCancel(ctx))
+}
+
+// taskLifetimeKey is the context key for a context that ends when the
+// transport serving a request shuts down. Each transport sets its own, so a
+// task is cancelled with the transport that started it and not with another
+// transport serving the same MCPServer.
+type taskLifetimeKey struct{}
+
+// withTaskLifetime returns a copy of ctx under which started tasks are
+// cancelled when lifetime ends.
+func withTaskLifetime(ctx, lifetime context.Context) context.Context {
+	return context.WithValue(ctx, taskLifetimeKey{}, lifetime)
+}
+
+// cancelTaskOnShutdown cancels entry, as tasks/cancel does, once the lifetime
+// set on ctx by withTaskLifetime ends. A worker calls the returned stop func
+// when its handler returns. A nil stop means shutdown already cancelled the
+// entry and the worker must skip its handler. With a TaskStore nothing is
+// cancelled: the stored task stays running for the next server to resume.
+func (s *MCPServer) cancelTaskOnShutdown(ctx context.Context, entry *taskEntry) (stop func() bool) {
+	if s.taskStore != nil {
+		return func() bool { return false }
+	}
+	lifetime, ok := ctx.Value(taskLifetimeKey{}).(context.Context)
+	if !ok {
+		return func() bool { return false }
+	}
+	hookCtx := context.WithoutCancel(ctx)
+	cancel := func() {
+		// AfterFunc runs outside the worker's recovery. The worker starts
+		// after createTask returns, so cancellation hooks run inline here.
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("mcp-go: panic cancelling task %s on shutdown: %v", entry.task.TaskId, r)
+			}
+		}()
+		_ = s.cancelTaskEntry(hookCtx, entry, "Task cancelled by server shutdown", false)
+	}
+	if lifetime.Err() != nil {
+		cancel()
+		return nil
+	}
+	return context.AfterFunc(lifetime, cancel)
 }
 
 // executeTaskTool executes a task tool handler asynchronously.
@@ -2780,6 +2852,11 @@ func (s *MCPServer) executeTaskTool(
 		_ = s.cancelTaskEntry(context.WithoutCancel(ctx), entry, context.Canceled.Error(), false)
 		return
 	}
+	stop := s.cancelTaskOnShutdown(ctx, entry)
+	if stop == nil {
+		return
+	}
+	defer stop()
 
 	// Execute the task tool handler
 	result, err := taskTool.Handler(taskCtx, request)
@@ -2859,10 +2936,9 @@ func (s *MCPServer) executeRegularToolAsTask(
 	regularTool ServerTool,
 	request mcp.CallToolRequest,
 ) {
-	// This runs in its own goroutine.
 	defer func() {
 		if r := recover(); r != nil {
-			s.completeTask(entry, nil, fmt.Errorf("panic in task tool handler %s: %v", request.Params.Name, r))
+			s.completeTask(entry, nil, fmt.Errorf("panic in tool handler %s: %v", request.Params.Name, r))
 		}
 	}()
 
@@ -2883,6 +2959,11 @@ func (s *MCPServer) executeRegularToolAsTask(
 		_ = s.cancelTaskEntry(context.WithoutCancel(ctx), entry, context.Canceled.Error(), false)
 		return
 	}
+	stop := s.cancelTaskOnShutdown(ctx, entry)
+	if stop == nil {
+		return
+	}
+	defer stop()
 
 	// Execute the regular tool handler with middleware applied
 	finalHandler := regularTool.Handler
@@ -3045,7 +3126,7 @@ func (s *MCPServer) awaitTaskInput(
 		}
 		return nil, false
 	}
-	s.sendTaskStatusNotification(entry)
+	s.notifyTaskSubscribers(entry)
 
 	select {
 	case <-entry.inputReady:
@@ -3084,7 +3165,7 @@ func (s *MCPServer) awaitTaskInput(
 		}
 		return nil, false
 	}
-	s.sendTaskStatusNotification(entry)
+	s.notifyTaskSubscribers(entry)
 	return responses, true
 }
 
@@ -3387,7 +3468,9 @@ func (s *MCPServer) handleTaskResult(
 	case *mcp.CallToolResult:
 		result.Content = taskResult.Content
 		result.StructuredContent = taskResult.StructuredContent
-		if len(taskResult.RawStructuredContent) > 0 {
+		// Match CallToolResult.MarshalJSON when a handler fills in a decoded null.
+		raw := bytes.TrimSpace(taskResult.RawStructuredContent)
+		if len(raw) > 0 && (taskResult.StructuredContent == nil || !bytes.Equal(raw, []byte("null"))) {
 			result.StructuredContent = append(json.RawMessage(nil), taskResult.RawStructuredContent...)
 		}
 		result.IsError = taskResult.IsError
@@ -3449,6 +3532,8 @@ func (s *MCPServer) handleCancelTask(
 	return &result, nil
 }
 
+const maxCompletionValues = 100
+
 func (s *MCPServer) handleComplete(
 	ctx context.Context,
 	id any,
@@ -3499,6 +3584,11 @@ func (s *MCPServer) handleComplete(
 	// rather than null.
 	if result.Completion.Values == nil {
 		result.Completion.Values = []string{}
+	}
+	if n := len(result.Completion.Values); n > maxCompletionValues {
+		result.Completion.Values = result.Completion.Values[:maxCompletionValues]
+		result.Completion.Total = max(result.Completion.Total, n)
+		result.Completion.HasMore = true
 	}
 	return result, nil
 }
@@ -3552,6 +3642,7 @@ func (s *MCPServer) createTaskFor(ctx context.Context, taskID string, toolName s
 		}
 		entry.request = raw
 	}
+	entry.stdioOwner, _ = ClientSessionFromContext(ctx).(*stdioListener)
 
 	// Single critical section for check + increment + insert
 	s.tasksMu.Lock()
@@ -3901,7 +3992,7 @@ func (s *MCPServer) commitComplete(entry *taskEntry, result any, err error) {
 	s.tasksMu.Unlock()
 
 	// Send task status notification
-	s.sendTaskStatusNotification(entry)
+	s.sendTaskStatusNotification(entry, task)
 
 	// Fire task hooks, after the created hook if it is still running
 	if s.taskHooks != nil {
@@ -3926,8 +4017,6 @@ func (s *MCPServer) cancelTask(ctx context.Context, taskID string, rejectTermina
 }
 
 // cancelTaskEntry records a cancellation and invokes observers after unlocking.
-// TODO: When integrating #1388, update its shutdown callback to call
-// s.cancelTaskEntry(hookCtx, entry, "Task cancelled by server shutdown", false).
 func (s *MCPServer) cancelTaskEntry(ctx context.Context, entry *taskEntry, message string, rejectTerminal bool) error {
 	return s.cancelEntry(ctx, entry, message, rejectTerminal, false)
 }
@@ -4046,7 +4135,7 @@ func (s *MCPServer) commitCancel(ctx context.Context, entry *taskEntry, message 
 	if cancel != nil {
 		cancel()
 	}
-	s.sendTaskStatusNotification(entry)
+	s.sendTaskStatusNotification(entry, task)
 	if s.taskHooks != nil {
 		// After the created hook, if it is still running.
 		s.fireTaskHook(ctx, entry, func(ctx context.Context) { s.taskHooks.taskCancelled(ctx, metrics) })
@@ -4092,20 +4181,28 @@ func (s *MCPServer) scheduleTaskCleanup(taskID string, expected *taskEntry, ttlM
 }
 
 // sendTaskStatusNotification sends a notification when a task's status changes.
-// Legacy tasks notify the session that created them; modern (SEP-2663) tasks
+// Legacy tasks notify only their originating session; modern (SEP-2663) tasks
 // are pushed only to sessions that subscribed to the task's ID via
 // subscriptions/listen, because a task ID is a bearer handle an untargeted
 // broadcast would leak.
-func (s *MCPServer) sendTaskStatusNotification(entry *taskEntry) {
+func (s *MCPServer) sendTaskStatusNotification(entry *taskEntry, task mcp.Task) {
 	if entry.modernTask {
 		s.notifyTaskSubscribers(entry)
 		return
 	}
-	sessionID := entry.sessionID
-	if sessionID == "" {
+	if entry.sessionID == "" {
 		return
 	}
-	task := entry.task
+	// Resolve the destination once. Even if Listen returns after this lookup,
+	// the selected queue belongs to the original listener.
+	value, _ := s.sessions.Load(entry.sessionID)
+	session, ok := value.(ClientSession)
+	if !ok || !session.Initialized() {
+		return
+	}
+	if listener, _ := session.(*stdioListener); listener != entry.stdioOwner {
+		return
+	}
 
 	// Convert task to map[string]any for notification params
 	taskMap := map[string]any{
@@ -4113,6 +4210,7 @@ func (s *MCPServer) sendTaskStatusNotification(entry *taskEntry) {
 		"status":        task.Status,
 		"createdAt":     task.CreatedAt,
 		"lastUpdatedAt": task.LastUpdatedAt,
+		"ttl":           nil, // required by the spec, null means unlimited
 	}
 
 	if task.TTL != nil {
@@ -4128,7 +4226,7 @@ func (s *MCPServer) sendTaskStatusNotification(entry *taskEntry) {
 		taskMap["pollIntervalMs"] = *task.PollInterval // SEP-2663 field name
 	}
 
-	_ = s.SendNotificationToSpecificClient(sessionID, mcp.MethodNotificationTasksStatus, taskMap)
+	_ = s.sendSessionNotification(session, mcp.MethodNotificationTasksStatus, taskMap)
 }
 
 // getSessionID extracts the session ID from the context.

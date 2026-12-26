@@ -52,9 +52,10 @@ func TestGetTaskHookCannotChangeNestedInputs(t *testing.T) {
 			mutate: func(request mcp.InputRequest) {
 				request.Sampling.SystemPrompt = "changed"
 				request.Sampling.Messages[0].Role = mcp.RoleAssistant
-				content := request.Sampling.Messages[0].Content.(map[string]any)
-				content["text"] = "changed"
-				content["annotations"].(map[string]any)["audience"].([]any)[0] = "assistant"
+				content := request.Sampling.Messages[0].Content.(mcp.TextContent)
+				content.Annotations.Audience[0] = mcp.RoleAssistant
+				content.Text = "changed"
+				request.Sampling.Messages[0].Content = content
 				request.Sampling.ModelPreferences.Hints[0].Name = "changed"
 				request.Sampling.StopSequences[0] = "changed"
 				request.Sampling.Metadata.(map[string]any)["tags"].([]any)[0] = "changed"

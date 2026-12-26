@@ -308,6 +308,9 @@ func (s *StreamableHTTPServer) startListeningPump(session *streamableHttpSession
 			case nt := <-session.notificationChannel:
 				st.deliver(ctx, nt, false)
 			case samplingReq := <-session.samplingRequestChan:
+				if !samplingReq.take() {
+					continue
+				}
 				st.deliver(ctx, mcp.JSONRPCRequest{
 					JSONRPC: "2.0",
 					ID:      mcp.NewRequestId(samplingReq.requestID),
@@ -316,7 +319,17 @@ func (s *StreamableHTTPServer) startListeningPump(session *streamableHttpSession
 					},
 					Params: samplingReq.request.CreateMessageParams,
 				}, false)
+				if cancel := samplingReq.wrote(); cancel != nil {
+					// The request's wait ended before its write finished:
+					// deliver the cancellation right behind it, on this
+					// stream, so the client never processes the request
+					// without its cancellation following.
+					st.deliver(ctx, *cancel, false)
+				}
 			case elicitationReq := <-session.elicitationRequestChan:
+				if !elicitationReq.take() {
+					continue
+				}
 				st.deliver(ctx, mcp.JSONRPCRequest{
 					JSONRPC: "2.0",
 					ID:      mcp.NewRequestId(elicitationReq.requestID),
@@ -325,7 +338,17 @@ func (s *StreamableHTTPServer) startListeningPump(session *streamableHttpSession
 					},
 					Params: elicitationReq.request.Params,
 				}, false)
+				if cancel := elicitationReq.wrote(); cancel != nil {
+					// The request's wait ended before its write finished:
+					// deliver the cancellation right behind it, on this
+					// stream, so the client never processes the request
+					// without its cancellation following.
+					st.deliver(ctx, *cancel, false)
+				}
 			case rootsReq := <-session.rootsRequestChan:
+				if !rootsReq.take() {
+					continue
+				}
 				st.deliver(ctx, mcp.JSONRPCRequest{
 					JSONRPC: "2.0",
 					ID:      mcp.NewRequestId(rootsReq.requestID),
@@ -333,6 +356,13 @@ func (s *StreamableHTTPServer) startListeningPump(session *streamableHttpSession
 						Method: string(mcp.MethodListRoots),
 					},
 				}, false)
+				if cancel := rootsReq.wrote(); cancel != nil {
+					// The request's wait ended before its write finished:
+					// deliver the cancellation right behind it, on this
+					// stream, so the client never processes the request
+					// without its cancellation following.
+					st.deliver(ctx, *cancel, false)
+				}
 			case <-stop:
 				return
 			}
@@ -369,6 +399,13 @@ func (s *StreamableHTTPServer) serveListeningStream(w HTTPResponseWriter, r *HTT
 // stream is still live, continues delivering from there.
 func (s *StreamableHTTPServer) handleResumeGet(w HTTPResponseWriter, r *HTTPRequest, lastEventID string) {
 	sessionID := r.header().Get(HeaderKeySessionID)
+
+	// Ownership is enforced before the event store is touched, so a caller
+	// that does not own the session cannot probe or replay its events.
+	if s.sessionOwner != nil && !s.sessionOwnedBy(r, s.resolveSessionIdManager(r), sessionID) {
+		writeHTTPError(w, "Invalid session ID", http.StatusNotFound)
+		return
+	}
 
 	// Probe the store to locate the stream (and reject IDs this session does
 	// not own) before writing any response bytes. The events themselves are
