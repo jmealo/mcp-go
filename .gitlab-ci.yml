@@ -49,6 +49,8 @@ lint:
     - go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.8.0
     # Issues that are already on the target branch do not fail the job.
     - BASE="${CI_MERGE_REQUEST_DIFF_BASE_SHA:-$CI_COMMIT_BEFORE_SHA}"
+    # The before-SHA is all zeros on manual and scheduled pipelines.
+    - git cat-file -e "${BASE}^{commit}" 2>/dev/null || BASE=HEAD~1
     - golangci-lint run --new-from-rev="$BASE" ./...
     - cd otel && golangci-lint run --new-from-rev="$BASE" ./...
 

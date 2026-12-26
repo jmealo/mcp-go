@@ -20,5 +20,5 @@ base=$(git commit-tree "$tree" -p "$ours" -m "Automatic merge of $theirs, confli
 review=$(git commit-tree "$head^{tree}" -p "$base" -m "Resolutions and fixes in $(git rev-parse "$head")")
 
 git --no-pager diff --stat "$base" "$review"
-git push --force "$remote" "$base:refs/heads/sync-review/$name-base" "$review:refs/heads/sync-review/$name"
+git push --atomic --force "$remote" "$base:refs/heads/sync-review/$name-base" "$review:refs/heads/sync-review/$name"
 echo "Open the review MR: sync-review/$name -> sync-review/$name-base"
