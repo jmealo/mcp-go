@@ -1,0 +1,25 @@
+Auto-merging README.md
+Auto-merging client/client.go
+Auto-merging client/iter.go
+Auto-merging client/protocol.go
+Auto-merging go.mod
+CONFLICT (content): Merge conflict in go.mod
+Auto-merging mcp/discover.go
+Auto-merging mcp/types.go
+Auto-merging mcp/utils.go
+Auto-merging mcp/utils_additional_test.go
+Auto-merging server/internal/gen/request_handler.go.tmpl
+CONFLICT (content): Merge conflict in server/internal/gen/request_handler.go.tmpl
+Auto-merging server/request_handler.go
+CONFLICT (content): Merge conflict in server/request_handler.go
+Auto-merging server/response.go
+Auto-merging server/server.go
+CONFLICT (content): Merge conflict in server/server.go
+Auto-merging server/sse.go
+Auto-merging server/streamable_http.go
+Auto-merging server/task_hook_ordering_test.go
+Auto-merging server/task_hooks_test.go
+Auto-merging server/task_limit_test.go
+Auto-merging server/task_test.go
+Auto-merging www/docs/pages/servers/tasks.mdx
+Automatic merge failed; fix conflicts and then commit the result.

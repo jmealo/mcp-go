@@ -3,6 +3,7 @@
 package mcp
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -223,6 +224,33 @@ type JSONRPCMessage any
 // ProgressToken is used to associate progress notifications with the original request.
 type ProgressToken any
 
+// decodeProtocolToken preserves integer tokens that cannot be represented
+// exactly as a float64. Strings and small integers keep their existing
+// representations.
+func decodeProtocolToken(data []byte) (any, error) {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	var value any
+	if err := decoder.Decode(&value); err != nil {
+		return nil, err
+	}
+	number, ok := value.(json.Number)
+	if !ok {
+		return value, nil
+	}
+	if integer, ok := integerRequestNumber(number); ok {
+		if value, ok := integer.(int64); ok && value >= minSafeInteger && value <= maxSafeInteger {
+			return float64(value), nil
+		}
+		return number, nil
+	}
+	parsed, err := number.Float64()
+	if err != nil {
+		return number, nil
+	}
+	return parsed, nil
+}
+
 // Cursor is an opaque token used to represent a cursor for pagination.
 type Cursor string
 
@@ -253,13 +281,13 @@ func (m *Meta) MarshalJSON() ([]byte, error) {
 }
 
 func (m *Meta) UnmarshalJSON(data []byte) error {
-	raw := make(map[string]any)
-	if err := json.Unmarshal(data, &raw); err != nil {
+	fields, err := decodeMetadata(data, nil)
+	if err != nil {
 		return err
 	}
-	m.ProgressToken = raw["progressToken"]
-	delete(raw, "progressToken")
-	m.AdditionalFields = raw
+	m.ProgressToken = fields["progressToken"]
+	delete(fields, "progressToken")
+	m.AdditionalFields = fields
 	return nil
 }
 
@@ -339,6 +367,18 @@ func (p *NotificationParams) UnmarshalJSON(data []byte) error {
 	}
 	m := make(map[string]any, len(fields))
 	for name, raw := range fields {
+		if name == "progressToken" {
+			if token, err := decodeProtocolToken(raw); err == nil {
+				m[name] = token
+				continue
+			}
+		}
+		if name == "_meta" {
+			if meta, err := decodeMetadata(raw, nil); err == nil {
+				m[name] = meta
+				continue
+			}
+		}
 		if name == "requestId" {
 			var id RequestId
 			if err := json.Unmarshal(raw, &id); err == nil {
@@ -357,7 +397,7 @@ func (p *NotificationParams) UnmarshalJSON(data []byte) error {
 	}
 
 	meta := make(map[string]any)
-	if v, ok := m["_meta"].(map[string]any); ok {
+	if v, ok := m["_meta"].(map[string]any); ok && v != nil {
 		meta = v
 	}
 	delete(m, "_meta")
@@ -365,6 +405,37 @@ func (p *NotificationParams) UnmarshalJSON(data []byte) error {
 	p.AdditionalFields = m
 
 	return nil
+}
+
+// decodeMetadata preserves large integer progress tokens and subscription IDs
+// while retaining the usual JSON decoding for other metadata fields.
+func decodeMetadata(data []byte, meta map[string]any) (map[string]any, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return nil, err
+	}
+	if fields == nil {
+		return nil, nil
+	}
+	if meta == nil {
+		meta = make(map[string]any, len(fields))
+	}
+	for name, raw := range fields {
+		if name == "progressToken" || name == MetaKeySubscriptionID {
+			token, err := decodeProtocolToken(raw)
+			if err != nil {
+				return nil, err
+			}
+			meta[name] = token
+			continue
+		}
+		var value any
+		if err := json.Unmarshal(raw, &value); err != nil {
+			return nil, err
+		}
+		meta[name] = value
+	}
+	return meta, nil
 }
 
 type Result struct {
@@ -809,6 +880,26 @@ type ProgressNotificationParams struct {
 	// Message related to progress. This should provide relevant human-readable
 	// progress information.
 	Message string `json:"message,omitempty"`
+}
+
+// UnmarshalJSON preserves integer progress tokens outside the float64 safe range.
+func (p *ProgressNotificationParams) UnmarshalJSON(data []byte) error {
+	type paramsAlias ProgressNotificationParams
+	aux := struct {
+		ProgressToken json.RawMessage `json:"progressToken"`
+		*paramsAlias
+	}{paramsAlias: (*paramsAlias)(p)}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	if aux.ProgressToken != nil {
+		token, err := decodeProtocolToken(aux.ProgressToken)
+		if err != nil {
+			return err
+		}
+		p.ProgressToken = token
+	}
+	return nil
 }
 
 /* Pagination */
@@ -1377,6 +1468,8 @@ type ResourceLink struct {
 	// A pointer is used so that an explicit zero size remains distinguishable
 	// from an unset value.
 	Size *int64 `json:"size,omitempty"`
+	// Icons provides visual identifiers for the linked resource.
+	Icons []Icon `json:"icons,omitempty"`
 }
 
 func (ResourceLink) isContent() {}
