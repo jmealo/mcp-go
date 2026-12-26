@@ -295,6 +295,8 @@ func TestRefreshStoredTask(t *testing.T) {
 	claimed := startLegacyTask(t, s, "work")
 	gone := startLegacyTask(t, s, "work")
 	untouched := startLegacyTask(t, s, "work")
+	// A task stopped before its handler starts never runs it.
+	require.Eventually(t, func() bool { return started.Load() == 4 }, 5*time.Second, time.Millisecond)
 
 	b := durableServer(store)
 	require.NoError(t, b.cancelTask(ctx, cancelled, false))
