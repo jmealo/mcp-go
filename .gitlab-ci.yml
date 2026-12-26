@@ -1,0 +1,82 @@
+# Mirrors .github/workflows (ci, golangci-lint, conformance), which upstream owns.
+stages: [test, conformance]
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+variables:
+  GOMODCACHE: "$CI_PROJECT_DIR/.go/pkg/mod"
+  GOCACHE: "$CI_PROJECT_DIR/.go/cache"
+
+.go:
+  stage: test
+  tags: [azure-spot-x64]
+  image: "${CI_DEPENDENCY_PROXY_GROUP_IMAGE_PREFIX}/golang:1.26-bookworm"
+  interruptible: true
+  cache:
+    key:
+      prefix: "$CI_JOB_NAME_SLUG"
+      files: [go.sum]
+    paths: [.go/pkg/mod/, .go/cache/]
+  retry:
+    max: 2
+    when: [runner_system_failure, runner_interrupted]
+
+test:
+  extends: .go
+  script:
+    - go test ./... -race
+
+test-otel:
+  extends: .go
+  script:
+    - cd otel
+    - go test ./... -race
+
+verify-codegen:
+  extends: .go
+  script:
+    - go generate ./...
+    - git diff --exit-code
+
+lint:
+  extends: .go
+  variables:
+    GIT_DEPTH: "0"
+  script:
+    - go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.8.0
+    # Issues that are already on the target branch do not fail the job.
+    - BASE="${CI_MERGE_REQUEST_DIFF_BASE_SHA:-$CI_COMMIT_BEFORE_SHA}"
+    # The before-SHA is all zeros on manual and scheduled pipelines.
+    - git cat-file -e "${BASE}^{commit}" 2>/dev/null || BASE=HEAD~1
+    - golangci-lint run --new-from-rev="$BASE" ./...
+    - cd otel && golangci-lint run --new-from-rev="$BASE" ./...
+
+conformance:build:
+  extends: .go
+  script:
+    - CGO_ENABLED=0 go build -o conformance-server ./examples/conformance
+  artifacts:
+    paths: [conformance-server]
+    expire_in: 1 day
+
+conformance:
+  stage: conformance
+  needs: ["conformance:build"]
+  tags: [azure-spot-x64]
+  image: "${CI_DEPENDENCY_PROXY_GROUP_IMAGE_PREFIX}/node:22-bookworm"
+  interruptible: true
+  retry:
+    max: 2
+    when: [runner_system_failure, runner_interrupted]
+  script:
+    - python3 -m unittest discover -s scripts -p 'test_*.py'
+    - ./conformance-server > conformance-server.log 2>&1 &
+    - curl --retry 30 --retry-delay 1 --retry-connrefused -fsS http://127.0.0.1:3000/health
+    - python3 scripts/check_conformance.py --url http://127.0.0.1:3000/mcp --baseline conformance/server/expected-failures.yml
+  artifacts:
+    when: on_failure
+    paths: [conformance-server.log]
+    expire_in: 7 days
