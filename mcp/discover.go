@@ -61,6 +61,9 @@ type SubscriptionFilter struct {
 	// handleSubscriptionsListen. Task subscriptions a server cannot serve
 	// (no task capability) are omitted from the acknowledged filter.
 	TaskIDs []string `json:"taskIds,omitempty"`
+	// EventsListChanged opts in to notifications/events/list_changed. It is
+	// added by the SEP-3415 events extension ([ExtensionEvents]).
+	EventsListChanged bool `json:"eventsListChanged,omitempty"`
 }
 
 // IsEmpty reports whether the filter requests no notifications the server
@@ -70,7 +73,8 @@ func (f SubscriptionFilter) IsEmpty() bool {
 		!f.PromptsListChanged &&
 		!f.ResourcesListChanged &&
 		len(f.ResourceSubscriptions) == 0 &&
-		len(f.TaskIDs) == 0
+		len(f.TaskIDs) == 0 &&
+		!f.EventsListChanged
 }
 
 // SubscriptionsListenRequest opens a long-lived stream for receiving
