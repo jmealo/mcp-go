@@ -223,7 +223,13 @@ func (s *MCPServer) allowedSubscriptions(want mcp.SubscriptionFilter) mcp.Subscr
 	// requesters upstream in handleSubscriptionsListen.
 	_, tasksExtension := s.capabilities.extensions[mcp.ExtensionTasks]
 	if len(want.TaskIDs) > 0 && (s.capabilities.tasks != nil || tasksExtension) {
-		allowed.TaskIDs = append([]string(nil), want.TaskIDs...)
+		seen := make(map[string]struct{}, len(want.TaskIDs))
+		for _, id := range want.TaskIDs {
+			if _, dup := seen[id]; !dup {
+				seen[id] = struct{}{}
+				allowed.TaskIDs = append(allowed.TaskIDs, id)
+			}
+		}
 	}
 	return allowed
 }

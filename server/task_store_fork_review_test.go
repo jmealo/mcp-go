@@ -126,3 +126,63 @@ func TestTaskStore_UpdateForAnotherServersTaskIsRefused(t *testing.T) {
 	require.NotNil(t, reqErr, "acknowledging would drop the answers")
 	assert.Equal(t, mcp.INTERNAL_ERROR, reqErr.code)
 }
+
+// claimAfterReadStore runs claim between reading a record and returning it.
+type claimAfterReadStore struct {
+	TaskStore
+	claim func()
+	once  sync.Once
+}
+
+func (c *claimAfterReadStore) Get(ctx context.Context, id string) (TaskRecord, error) {
+	rec, err := c.TaskStore.Get(ctx, id)
+	c.once.Do(c.claim)
+	return rec, err
+}
+
+func TestTaskStore_ResultWaitsOnTaskClaimedMeanwhile(t *testing.T) {
+	inner := NewMemoryTaskStore(nil)
+	first := durableServer(inner)
+	t.Cleanup(first.StopTaskStore)
+	first.AddTool(taskTool("work"), func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	id := startLegacyTask(t, first, "work")
+
+	store := &claimAfterReadStore{TaskStore: inner}
+	second := durableServer(store)
+	t.Cleanup(second.StopTaskStore)
+	second.AddTool(taskTool("work"), func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return mcp.NewToolResultText("resumed"), nil
+	})
+	store.claim = func() {
+		report, err := second.ResumeTasks(t.Context())
+		assert.NoError(t, err)
+		assert.Len(t, report.Resumed, 1)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	res, reqErr := second.handleTaskResult(ctx, 1, mcp.TaskResultRequest{Params: mcp.TaskResultParams{TaskId: id}})
+	require.Nil(t, reqErr)
+	raw, err := json.Marshal(res)
+	require.NoError(t, err)
+	assert.Contains(t, string(raw), "resumed")
+}
+
+type failingGetStore struct{ TaskStore }
+
+func (failingGetStore) Get(context.Context, string) (TaskRecord, error) {
+	return TaskRecord{}, errors.New("database unavailable")
+}
+
+func TestTaskNotifications_FailedReadForSubscriberIsLogged(t *testing.T) {
+	logs := &syncBuffer{}
+	s := durableServer(failingGetStore{NewMemoryTaskStore(nil)})
+	t.Cleanup(s.StopTaskStore)
+	s.requestLogger = slog.New(slog.NewTextHandler(logs, nil))
+	s.notifyMissedTaskStates(t.Context(), newListenSession(), []string{"unread"})
+	assert.Contains(t, logs.String(), "database unavailable")
+	assert.Contains(t, logs.String(), "unread")
+}

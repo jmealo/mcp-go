@@ -14,6 +14,7 @@ import (
 	"mime"
 	"net/url"
 	"path"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -62,7 +63,7 @@ func WithSkillFilter(filter SkillFilterFunc) ServerOption {
 // It returns an error for a skill clients could read differently: one with a
 // file that is not regular (such as a symlink), or with frontmatter that uses
 // anchors, aliases, merge keys, non-string keys, custom tags, unquoted
-// timestamps, or numbers YAML versions disagree on (017, 1_000). Quote such
+// timestamps, or numbers YAML versions disagree on (017, 1_000, 1e3). Quote such
 // values. mcp.Skill.Validate gives the other limits.
 func NewSkillFromFS(fsys fs.FS, dir string) (ServerSkill, error) {
 	name := path.Base(dir)
@@ -176,6 +177,10 @@ var frontmatterTags = map[string]bool{
 	"!!map": true, "!!seq": true,
 }
 
+// plainFloat is the float form every YAML version reads the same: YAML 1.1
+// reads 1e3 and 1.0e3 as strings, because it needs a point and a signed exponent.
+var plainFloat = regexp.MustCompile(`^-?[0-9]+\.[0-9]+([eE][-+][0-9]+)?$`)
+
 // plainInt reports whether v is a decimal int64 with no leading zero, plus
 // sign or separators: the integer form every YAML version reads the same.
 func plainInt(v string) bool {
@@ -193,7 +198,7 @@ func checkFrontmatterNode(n *yaml.Node) error {
 	if n.Kind != yaml.DocumentNode && !frontmatterTags[n.Tag] {
 		return fmt.Errorf("line %d: value %q has YAML type %s; quote it", n.Line, n.Value, n.Tag)
 	}
-	if n.Tag == "!!int" && !plainInt(n.Value) || n.Tag == "!!float" && strings.Contains(n.Value, "_") {
+	if n.Tag == "!!int" && !plainInt(n.Value) || n.Tag == "!!float" && !plainFloat.MatchString(n.Value) {
 		return fmt.Errorf("line %d: number %q is read differently by YAML versions; quote it", n.Line, n.Value)
 	}
 	for i, child := range n.Content {

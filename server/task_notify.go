@@ -3,8 +3,10 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
+	"reflect"
 
 	"github.com/mark3labs/mcp-go/mcp"
 )
@@ -86,12 +88,23 @@ func (s *MCPServer) taskNotification(entry *taskEntry) (mcp.JSONRPCNotification,
 	return notification, err
 }
 
+// maxMissedTaskStates bounds the store reads one subscriptions/listen causes.
+const maxMissedTaskStates = 100
+
 // notifyMissedTaskStates sends a new subscriber the state of each task that
 // left working before the subscription began, which no later change reports.
 func (s *MCPServer) notifyMissedTaskStates(ctx context.Context, session ClientSession, taskIDs []string) {
+	if len(taskIDs) > maxMissedTaskStates {
+		s.logTaskStore("task subscription: current state sent only for the first tasks",
+			"requested", len(taskIDs), "limit", maxMissedTaskStates)
+		taskIDs = taskIDs[:maxMissedTaskStates]
+	}
 	for _, id := range taskIDs {
 		entry, err := s.getTaskEntry(ctx, id)
 		if err != nil {
+			if errors.Is(err, errTaskStoreFailure) {
+				s.logTaskStore("task store: task not read for a new subscriber; its current state was not sent", "task", id, "error", err)
+			}
 			continue
 		}
 		s.tasksMu.RLock()
@@ -100,8 +113,18 @@ func (s *MCPServer) notifyMissedTaskStates(ctx context.Context, session ClientSe
 		if working {
 			continue
 		}
-		if notification, err := s.taskNotification(entry); err == nil {
-			_ = s.sendNotificationToSpecificClient(session, notification)
+		// A change made while sending may have been reported first, so send
+		// again until the last state sent is the current one.
+		var sent mcp.NotificationParams
+		for {
+			notification, err := s.taskNotification(entry)
+			if err != nil || reflect.DeepEqual(notification.Params, sent) {
+				break
+			}
+			if s.sendNotificationToSpecificClient(session, notification) != nil {
+				break
+			}
+			sent = notification.Params
 		}
 	}
 }
