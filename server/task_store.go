@@ -75,9 +75,10 @@ type TaskRecordError struct {
 
 // TaskStore holds task records. Implementations must be safe for concurrent
 // use, and Update must be atomic: compare Revision, reject terminal records,
-// and write, as one step. The server calls Create and Update with contexts
-// that are never cancelled (a state change must not be lost to its request
-// ending), so an implementation must put its own deadline on every call.
+// and write, as one step. Creation and ordinary state writes use contexts that
+// are never cancelled (a state change must not be lost to its request ending);
+// writes made by ResumeTasks keep its caller's context. An implementation must
+// put its own deadline on every call.
 type TaskStore interface {
 	// Create stores a new record with Revision 1. ErrTaskExists if the ID is taken.
 	Create(ctx context.Context, rec TaskRecord) (TaskRecord, error)

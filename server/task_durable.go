@@ -166,10 +166,11 @@ func (s *MCPServer) recordFromEntryLocked(entry *taskEntry) TaskRecord {
 // taken, so a write never carries an older snapshot than one before it.
 // A conflict is re-read: a terminal record wins (returned with
 // ErrTaskTerminal). For a task this process runs, a newer non-terminal
-// record with another Owner means another server took it over
-// (ErrTaskOwnershipLost). One with our Owner is our own earlier write that
-// committed but reported an error, since a claim always changes the Owner:
-// the write is retried once on top of it, as for a read-only (remote) entry.
+// record means a newer claim took it over (ErrTaskOwnershipLost), unless it
+// has our Owner while we still hold entry. That is our own earlier write that
+// committed but reported an error, since this server claims a task again only
+// after dropping its entry: the write is retried once on top of it, as for a
+// read-only (remote) entry.
 func (s *MCPServer) storeWrite(ctx context.Context, entry *taskEntry, mutate func(*TaskRecord)) (TaskRecord, error) {
 	entry.storeMu.Lock()
 	defer entry.storeMu.Unlock()
@@ -193,14 +194,15 @@ func (s *MCPServer) storeWrite(ctx context.Context, entry *taskEntry, mutate fun
 		if gErr != nil {
 			return TaskRecord{}, gErr
 		}
-		entry.storeRevision(latest.Revision)
 		if latest.Task.Status.IsTerminal() {
 			return latest, ErrTaskTerminal
 		}
-		ownWrite := !entry.remote && latest.Owner == s.taskOwner
+		ownWrite := !entry.remote && latest.Owner == s.taskOwner && s.holds(entry)
 		if attempt > 0 || (!entry.remote && !ownWrite) {
+			// entry keeps its old revision, so a later write by it is refused too.
 			return latest, ErrTaskOwnershipLost
 		}
+		entry.storeRevision(latest.Revision)
 		if ownWrite {
 			s.tasksMu.RLock()
 			rec = s.recordFromEntryLocked(entry)

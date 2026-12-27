@@ -186,3 +186,43 @@ func TestTaskNotifications_FailedReadForSubscriberIsLogged(t *testing.T) {
 	assert.Contains(t, logs.String(), "database unavailable")
 	assert.Contains(t, logs.String(), "unread")
 }
+
+func TestTaskStore_DroppedRunCannotOverwriteItsSuccessor(t *testing.T) {
+	for name, sameServer := range map[string]bool{"reclaimed here": true, "claimed by another server": false} {
+		t.Run(name, func(t *testing.T) {
+			store := NewMemoryTaskStore(nil)
+			block := func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			s := durableServer(store)
+			t.Cleanup(s.StopTaskStore)
+			s.AddTool(taskTool("work"), block)
+			id := startLegacyTask(t, s, "work")
+			s.tasksMu.RLock()
+			old := s.tasks[id]
+			s.tasksMu.RUnlock()
+
+			successor := s
+			if sameServer {
+				require.True(t, s.StopLocalTask(id, "lease_lost"))
+			} else {
+				successor = durableServer(store)
+				t.Cleanup(successor.StopTaskStore)
+				successor.AddTool(taskTool("work"), block)
+			}
+			report, err := successor.ResumeTasks(t.Context())
+			require.NoError(t, err)
+			require.Len(t, report.Resumed, 1)
+
+			for range 2 {
+				_, err = s.storeWriteRetrying(old, func(r *TaskRecord) { r.Task.Status = mcp.TaskStatusFailed })
+				require.ErrorIs(t, err, ErrTaskOwnershipLost)
+			}
+			rec, err := store.Get(t.Context(), id)
+			require.NoError(t, err)
+			assert.Equal(t, mcp.TaskStatusWorking, rec.Task.Status)
+			assert.Equal(t, successor.taskOwner, rec.Owner)
+		})
+	}
+}
