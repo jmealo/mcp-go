@@ -3275,11 +3275,13 @@ func (s *MCPServer) handleUpdateTask(
 		return nil, taskLookupError(id, err)
 	}
 
-	if entry.remote && entry.task.Status == mcp.TaskStatusInputRequired {
+	// A stored working status can lag behind the server running the task, so
+	// acknowledging here could drop answers that server is waiting for.
+	if entry.remote && !entry.task.Status.IsTerminal() {
 		return nil, &requestError{
 			id:   id,
 			code: mcp.INTERNAL_ERROR,
-			err:  fmt.Errorf("task %q is awaiting input on another server instance", request.Params.TaskId),
+			err:  fmt.Errorf("task %q runs on another server instance, which must get its input", request.Params.TaskId),
 		}
 	}
 
@@ -3401,7 +3403,10 @@ func (s *MCPServer) handleTaskResult(
 	for {
 		if !task.Status.IsTerminal() {
 			s.tasksMu.RLock()
-			_, local := s.tasks[request.Params.TaskId]
+			live, local := s.tasks[request.Params.TaskId]
+			if local {
+				done = live.done // task may have been read from the store before this server claimed it
+			}
 			s.tasksMu.RUnlock()
 			if s.taskStore != nil && !local {
 				if err := s.waitStoredTerminal(ctx, request.Params.TaskId); err != nil {

@@ -43,7 +43,9 @@ type TaskRecord struct {
 	Modern bool `json:"modern,omitempty"`
 	// Protocol is the creating request's protocol info, restored on resume.
 	Protocol *RequestProtocolInfo `json:"protocol,omitempty"`
-	// Request is the original tools/call request, re-run on resume.
+	// Request is the tools/call request to run on resume. After an answered
+	// input round it includes the client's answers, which a person may have
+	// typed; they are kept until the record is deleted, so set a TTL.
 	Request json.RawMessage `json:"request,omitempty"`
 	// Result is the tool result (a CallToolResult) once the task completed.
 	Result json.RawMessage `json:"result,omitempty"`

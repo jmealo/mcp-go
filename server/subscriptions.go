@@ -169,6 +169,8 @@ func (s *MCPServer) handleSubscriptionsListen(
 		}
 	}
 
+	s.notifyMissedTaskStates(ctx, session, allowed.TaskIDs)
+
 	// Hold the stream open for as long as anything was subscribed. When the
 	// filter is empty there is nothing to deliver, so close immediately.
 	if !allowed.IsEmpty() {

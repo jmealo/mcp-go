@@ -16,8 +16,8 @@ import (
 // immediately, and the client polls tasks/get until the task reaches a terminal
 // state (completed, failed, or cancelled).
 // The task handler's context is the request context with per-request cancel
-// stripped (context.WithoutCancel); it is cancelled only by tasks/cancel or TTL
-// expiry, not by server shutdown. Blocking on ctx.Done() is the safe way to
+// stripped (context.WithoutCancel); it is cancelled by tasks/cancel, TTL expiry,
+// or shutdown of the transport that started it. Blocking on ctx.Done() is the safe way to
 // honour cancellation.
 //
 // Usage:

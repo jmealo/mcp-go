@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mark3labs/mcp-go/client/transport"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/stretchr/testify/assert"
@@ -250,4 +251,53 @@ func TestResolveTask_RejectsNonPositiveFallback(t *testing.T) {
 	c := startClient(t, newTaskServer(t, inputTool), WithTaskResolution())
 	_, err := c.ResolveTask(t.Context(), "any", WithResolveFallbackPollInterval(0))
 	assert.ErrorIs(t, err, ErrInvalidResolveFallbackPollInterval)
+}
+
+// staleGetTransport answers the poll after a tasks/update with the previous
+// tasks/get response, as a server reading an older stored state does.
+type staleGetTransport struct {
+	transport.Interface
+	last  *transport.JSONRPCResponse
+	stale bool
+	sent  int
+}
+
+func (s *staleGetTransport) SendRequest(ctx context.Context, req transport.JSONRPCRequest) (*transport.JSONRPCResponse, error) {
+	if req.Method == string(mcp.MethodTasksGet) && s.stale {
+		s.stale = false
+		s.sent++
+		return s.last, nil
+	}
+	resp, err := s.Interface.SendRequest(ctx, req)
+	switch req.Method {
+	case string(mcp.MethodTasksGet):
+		s.last = resp
+	case string(mcp.MethodTasksUpdate):
+		s.stale = true
+	}
+	return resp, err
+}
+
+func TestResolveTask_StaleInputRequestIsNotAskedAgain(t *testing.T) {
+	srv := newTaskServer(t, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		if _, ok := req.Params.InputResponses["confirm"]; ok {
+			return mcp.NewToolResultText("done"), nil
+		}
+		return inputTool(ctx, req)
+	})
+	asked := 0
+	c := startClient(t, srv, WithTaskResolution(),
+		WithTaskInputHandler(func(context.Context, string, mcp.InputRequests) (mcp.InputResponses, error) {
+			asked++
+			return mcp.InputResponses{"confirm": mcp.NewElicitationInputResponse(mcp.ElicitationResult{
+				ElicitationResponse: mcp.ElicitationResponse{Action: mcp.ElicitationResponseActionAccept},
+			})}, nil
+		}))
+	stale := &staleGetTransport{Interface: c.transport}
+	c.transport = stale
+
+	_, err := c.CallTool(t.Context(), mcp.CallToolRequest{Params: mcp.CallToolParams{Name: "deploy"}})
+	require.NoError(t, err)
+	assert.Equal(t, 1, stale.sent, "the stale read happened")
+	assert.Equal(t, 1, asked)
 }

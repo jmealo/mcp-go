@@ -205,3 +205,32 @@ func mustMarshal(t *testing.T, v any) string {
 	require.NoError(t, err)
 	return string(raw)
 }
+
+func TestTaskNotifications_FinishedBeforeSubscribing(t *testing.T) {
+	srv := NewMCPServer("push-test", "1.0.0", WithTasksExtension())
+	entry, err := srv.createTask(buildModernContext(srv.WithContext(t.Context(), newListenSession()), srv), "fast-task", "deploy", nil, nil)
+	require.NoError(t, err)
+	srv.completeTask(entry, mcp.NewToolResultText("deployed"), nil)
+
+	session, stop := subscribeToTask(t, srv, "fast-task")
+	defer stop()
+	select {
+	case n := <-session.notify:
+		assert.Equal(t, mcp.MethodNotificationTasks, n.Method)
+		assert.Equal(t, "fast-task", n.Params.AdditionalFields["taskId"])
+		assert.EqualValues(t, mcp.TaskStatusCompleted, n.Params.AdditionalFields["status"])
+	case <-time.After(2 * time.Second):
+		t.Fatal("a task that finished before the subscription was never reported")
+	}
+}
+
+func TestTaskNotifications_MissedStateKeepsSessionsApart(t *testing.T) {
+	srv := NewMCPServer("push-test", "1.0.0", WithTasksExtension())
+	entry, err := srv.createTask(buildModernContext(t.Context(), srv), "foreign-task", "deploy", nil, nil)
+	require.NoError(t, err)
+	srv.completeTask(entry, mcp.NewToolResultText("deployed"), nil)
+
+	session, stop := subscribeToTask(t, srv, "foreign-task")
+	stop()
+	assert.Empty(t, session.notify)
+}

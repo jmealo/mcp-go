@@ -114,3 +114,15 @@ func TestSSEShutdownBeforeStartKeepsTaskStoreRunning(t *testing.T) {
 	require.NoError(t, NewSSEServer(s).Shutdown(t.Context()))
 	assert.NoError(t, s.taskStoreCtx.Err())
 }
+
+func TestTaskStore_UpdateForAnotherServersTaskIsRefused(t *testing.T) {
+	store := NewMemoryTaskStore(nil)
+	s := durableServer(store)
+	t.Cleanup(s.StopTaskStore)
+	_, err := store.Create(t.Context(), TaskRecord{Task: mcp.NewTask("remote"), ToolName: "work", Owner: "other", Modern: true})
+	require.NoError(t, err)
+	ctx := WithRequestProtocolInfo(t.Context(), &RequestProtocolInfo{Modern: true, ProtocolVersion: mcp.ProtocolVersion20260728})
+	_, reqErr := s.handleUpdateTask(ctx, 1, mcp.UpdateTaskRequest{Params: mcp.UpdateTaskParams{TaskId: "remote"}})
+	require.NotNil(t, reqErr, "acknowledging would drop the answers")
+	assert.Equal(t, mcp.INTERNAL_ERROR, reqErr.code)
+}

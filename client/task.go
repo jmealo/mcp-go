@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -95,6 +96,10 @@ func WithResolveTaskInputHandler(h TaskInputHandlerFunc) ResolveTaskOption {
 // pollIntervalMs and the caller did not override the fallback.
 const defaultResolveFallbackPollInterval = 500 * time.Millisecond
 
+// minPollInterval keeps a server-suggested pollIntervalMs from making the
+// client poll in a tight loop.
+const minPollInterval = 50 * time.Millisecond
+
 // ResolveTask drives a task created by the Tasks extension (SEP-2663) to a
 // terminal state: it polls tasks/get at the server-suggested pollIntervalMs
 // (falling back to the configured interval), answers input_required rounds
@@ -120,6 +125,7 @@ func (c *Client) ResolveTask(
 		return nil, ErrInvalidResolveFallbackPollInterval
 	}
 
+	answered := make(map[string]struct{})
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -145,11 +151,19 @@ func (c *Client) ResolveTask(
 			if options.inputHandler == nil {
 				return nil, ErrTaskNeedsInput
 			}
-			responses, err := options.inputHandler(ctx, taskID, result.InputRequests)
+			// Keys are never reused in a task, so an answered one is a stale read.
+			outstanding := maps.Clone(result.InputRequests)
+			for key := range answered {
+				delete(outstanding, key)
+			}
+			if len(outstanding) == 0 && len(answered) > 0 {
+				break
+			}
+			responses, err := options.inputHandler(ctx, taskID, outstanding)
 			if err != nil {
 				return nil, fmt.Errorf("task input: %w", err)
 			}
-			if !answersAny(result.InputRequests, responses) {
+			if !answersAny(outstanding, responses) {
 				return nil, ErrTaskInputUnanswered
 			}
 			if _, err := c.UpdateTask(ctx, mcp.UpdateTaskRequest{
@@ -159,6 +173,9 @@ func (c *Client) ResolveTask(
 				},
 			}); err != nil {
 				return nil, fmt.Errorf("update task: %w", err)
+			}
+			for key := range responses {
+				answered[key] = struct{}{}
 			}
 			// The ack is eventually consistent: keep polling for the
 			// resulting transition.
@@ -170,7 +187,7 @@ func (c *Client) ResolveTask(
 			if *result.PollInterval > maxPollIntervalMilliseconds {
 				return nil, ErrServerPollIntervalOverflow
 			}
-			interval = time.Duration(*result.PollInterval) * time.Millisecond
+			interval = max(time.Duration(*result.PollInterval)*time.Millisecond, minPollInterval)
 		}
 
 		timer := time.NewTimer(interval)

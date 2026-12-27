@@ -433,7 +433,7 @@ When the limit is reached, new task creation requests will fail with an error. C
 
 ##### Transport Considerations for Task Handlers
 
-Task handlers run as background goroutines. Their context is not cancelled when `HandleMessage` returns. It stays alive until `tasks/cancel` cancels it or the task's TTL expires. Server shutdown does not cancel running tasks.
+Task handlers run as background goroutines. Their context is not cancelled when `HandleMessage` returns. It stays alive until `tasks/cancel` cancels it, the task's TTL expires, or the transport that started it shuts down (status message "Task cancelled by server shutdown"). With `WithTaskStore`, shutdown leaves tasks running in the store for the next server to resume.
 
 Blocking on `ctx.Done()` is therefore safe and is the recommended way to honour cancellation:
 
