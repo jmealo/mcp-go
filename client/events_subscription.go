@@ -269,7 +269,7 @@ func (c *Client) runPollSubscription(ctx context.Context, sub *EventSubscription
 			}
 		}
 		gap = false
-		advanced := cursor == nil || result.Cursor == nil || *cursor != *result.Cursor
+		advanced := result.Cursor != nil && (cursor == nil || *cursor != *result.Cursor)
 		cursor = result.Cursor
 		sub.setCursor(cursor)
 

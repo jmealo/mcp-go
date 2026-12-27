@@ -19,6 +19,14 @@ import (
 )
 
 func TestClient_SubscribeToEventWaitsWhenHasMoreDoesNotAdvance(t *testing.T) {
+	t.Run("same cursor", func(t *testing.T) { testHasMoreWithoutProgress(t, `"cursor":"1"`) })
+	t.Run("null cursor", func(t *testing.T) { testHasMoreWithoutProgress(t, `"cursor":null`) })
+}
+
+// testHasMoreWithoutProgress subscribes to a server without mcp-go's own
+// guard: every page claims that more wait and carries the given cursor.
+func testHasMoreWithoutProgress(t *testing.T, cursor string) {
+	t.Helper()
 	var polls atomic.Int32
 	srv := server.NewMCPServer("events", "1.0.0", server.WithEvents(server.EventsOptions{DefaultNextPoll: time.Millisecond}))
 	srv.AddEvent(server.ServerEvent{
@@ -28,7 +36,6 @@ func TestClient_SubscribeToEventWaitsWhenHasMoreDoesNotAdvance(t *testing.T) {
 			return &server.EventResult{Cursor: ptr("1"), Events: []server.EventInput{{EventID: "same"}}}, nil
 		},
 	})
-	// A server without mcp-go's own guard: every page claims that more wait.
 	inner := server.NewStreamableHTTPServer(srv)
 	httpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		recorder := httptest.NewRecorder()
@@ -36,7 +43,8 @@ func TestClient_SubscribeToEventWaitsWhenHasMoreDoesNotAdvance(t *testing.T) {
 		maps.Copy(w.Header(), recorder.Header())
 		w.Header().Del("Content-Length")
 		w.WriteHeader(recorder.Code)
-		_, _ = w.Write(bytes.ReplaceAll(recorder.Body.Bytes(), []byte(`"hasMore":false`), []byte(`"hasMore":true`)))
+		page := bytes.ReplaceAll(recorder.Body.Bytes(), []byte(`"hasMore":false`), []byte(`"hasMore":true`))
+		_, _ = w.Write(bytes.ReplaceAll(page, []byte(`"cursor":"1"`), []byte(cursor)))
 	}))
 	t.Cleanup(httpServer.Close)
 	tr, err := transport.NewStreamableHTTP(httpServer.URL)
@@ -49,7 +57,9 @@ func TestClient_SubscribeToEventWaitsWhenHasMoreDoesNotAdvance(t *testing.T) {
 	}})
 	require.NoError(t, err)
 
-	sub, err := c.SubscribeToEvent(t.Context(), EventSubscriptionOptions{Name: "tick", Cursor: ptr("0"), PollFloor: 200 * time.Millisecond})
+	const floor = 200 * time.Millisecond
+	started := time.Now()
+	sub, err := c.SubscribeToEvent(t.Context(), EventSubscriptionOptions{Name: "tick", Cursor: ptr("0"), PollFloor: floor})
 	require.NoError(t, err)
 	defer sub.Close()
 	go func() {
@@ -57,6 +67,8 @@ func TestClient_SubscribeToEventWaitsWhenHasMoreDoesNotAdvance(t *testing.T) {
 		}
 	}()
 	time.Sleep(500 * time.Millisecond)
-	assert.GreaterOrEqual(t, polls.Load(), int32(2))
-	assert.LessOrEqual(t, polls.Load(), int32(4), "one page that advances, then one poll per PollFloor")
+	made := int64(polls.Load())
+	assert.GreaterOrEqual(t, made, int64(2))
+	// One page may advance and be followed at once; the rest wait.
+	assert.LessOrEqual(t, made, 2+int64(time.Since(started)/floor))
 }
