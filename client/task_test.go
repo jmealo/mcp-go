@@ -194,3 +194,60 @@ func TestCallTaskTool_ResolutionCancelledTask(t *testing.T) {
 		t.Fatal("CallTool did not return after cancellation")
 	}
 }
+
+func TestCallTaskTool_DeadlineKeepsTaskID(t *testing.T) {
+	srv := newTaskServer(t, func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	c := startClient(t, srv, WithTaskResolution())
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+
+	_, err := c.CallTool(ctx, mcp.CallToolRequest{Params: mcp.CallToolParams{Name: "deploy"}})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	var unresolved *TaskUnresolvedError
+	require.ErrorAs(t, err, &unresolved)
+	_, err = c.CancelTask(t.Context(), mcp.CancelTaskRequest{Params: mcp.CancelTaskParams{TaskId: unresolved.TaskID}})
+	assert.NoError(t, err, "the task can still be cancelled")
+}
+
+func inputTool(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	return server.NewInputRequestBuilder("round-1").
+		Elicit("confirm", mcp.ElicitationParams{
+			Mode:            mcp.ElicitationModeForm,
+			Message:         "Proceed?",
+			RequestedSchema: map[string]any{"type": "object"},
+		}).ToolResult(), nil
+}
+
+func TestCallTaskTool_InputNotAnswered(t *testing.T) {
+	c := startClient(t, newTaskServer(t, inputTool), WithTaskResolution())
+	_, err := c.CallTool(t.Context(), mcp.CallToolRequest{Params: mcp.CallToolParams{Name: "deploy"}})
+	require.ErrorIs(t, err, ErrTaskNeedsInput)
+
+	calls := 0
+	c = startClient(t, newTaskServer(t, inputTool), WithTaskResolution(),
+		WithTaskInputHandler(func(context.Context, string, mcp.InputRequests) (mcp.InputResponses, error) {
+			calls++
+			return mcp.InputResponses{}, nil
+		}))
+	_, err = c.CallTool(t.Context(), mcp.CallToolRequest{Params: mcp.CallToolParams{Name: "deploy"}})
+	require.ErrorIs(t, err, ErrTaskInputUnanswered)
+	assert.Equal(t, 1, calls)
+}
+
+func TestTaskResolution_LeavesCallerExtensionsAlone(t *testing.T) {
+	extensions := map[string]any{"example/other": map[string]any{}}
+	c := startClient(t, newTaskServer(t, inputTool), WithTaskResolution(),
+		WithClientCapabilities(mcp.ClientCapabilities{Extensions: extensions}))
+	assert.Len(t, extensions, 1)
+	assert.Contains(t, c.effectiveCapabilities().Extensions, mcp.ExtensionTasks)
+	assert.Contains(t, c.effectiveCapabilities().Extensions, "example/other")
+}
+
+func TestResolveTask_RejectsNonPositiveFallback(t *testing.T) {
+	c := startClient(t, newTaskServer(t, inputTool), WithTaskResolution())
+	_, err := c.ResolveTask(t.Context(), "any", WithResolveFallbackPollInterval(0))
+	assert.ErrorIs(t, err, ErrInvalidResolveFallbackPollInterval)
+}

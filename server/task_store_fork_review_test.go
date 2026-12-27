@@ -107,3 +107,10 @@ func TestTaskStore_ListKeepsSessionsApart(t *testing.T) {
 	assert.Equal(t, []string{"none"}, list(t.Context()), "no session sees only tasks without one")
 	assert.Equal(t, []string{"mine"}, list(s.WithContext(t.Context(), &fakeSession{sessionID: "sess-1"})))
 }
+
+func TestSSEShutdownBeforeStartKeepsTaskStoreRunning(t *testing.T) {
+	s := durableServer(NewMemoryTaskStore(nil))
+	t.Cleanup(s.StopTaskStore)
+	require.NoError(t, NewSSEServer(s).Shutdown(t.Context()))
+	assert.NoError(t, s.taskStoreCtx.Err())
+}

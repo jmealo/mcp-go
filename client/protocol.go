@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"slices"
 	"time"
@@ -72,11 +73,10 @@ func (c *Client) effectiveCapabilities() mcp.ClientCapabilities {
 	// Task resolution is the handler for the Tasks extension: opting in
 	// declares the extension so servers may create tasks for this client.
 	if c.taskResolution {
-		if capabilities.Extensions == nil {
-			capabilities.Extensions = map[string]any{}
-			capabilities.Extensions[mcp.ExtensionTasks] = map[string]any{}
-		} else if _, declared := capabilities.Extensions[mcp.ExtensionTasks]; !declared {
-			capabilities.Extensions[mcp.ExtensionTasks] = map[string]any{}
+		if _, declared := capabilities.Extensions[mcp.ExtensionTasks]; !declared {
+			extensions := map[string]any{mcp.ExtensionTasks: map[string]any{}}
+			maps.Copy(extensions, capabilities.Extensions) // the configured map is the caller's
+			capabilities.Extensions = extensions
 		}
 	}
 	return capabilities

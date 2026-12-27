@@ -111,8 +111,8 @@ type TaskStore interface {
 // or use stateless requests.
 //
 // Shutdown: StopTaskStore must run at process shutdown. The streamable HTTP
-// and SSE servers' Shutdown call it; with stdio or a custom transport, call
-// it yourself.
+// and SSE servers' Shutdown call it; with stdio, a custom transport, or an SSE
+// server used only as an http.Handler, call it yourself.
 func WithTaskStore(store TaskStore) ServerOption {
 	return func(s *MCPServer) {
 		s.taskStore = store

@@ -11,13 +11,18 @@ import (
 
 // TaskInputHandlerFunc answers a task's outstanding inputRequests. It is
 // invoked when ResolveTask observes status input_required; the returned
-// responses are delivered with tasks/update. Returning an error aborts the
-// resolution and is returned to the caller.
+// responses are delivered with tasks/update. It may answer some of the
+// requests and is called again for the rest; answering none, or returning an
+// error, aborts the resolution and is returned to the caller.
 type TaskInputHandlerFunc func(ctx context.Context, taskID string, requests mcp.InputRequests) (mcp.InputResponses, error)
 
 // ErrTaskNeedsInput is returned when a task parks in input_required and no
 // input handler is registered to answer it.
 var ErrTaskNeedsInput = errors.New("task requires input but no task input handler is registered")
+
+// ErrTaskInputUnanswered is returned when the input handler answers none of a
+// task's outstanding inputRequests.
+var ErrTaskInputUnanswered = errors.New("task input handler answered none of the requests")
 
 // ErrInvalidResolveFallbackPollInterval is returned when ResolveTask is
 // configured with a non-positive fallback polling interval.
@@ -45,6 +50,20 @@ type TaskCancelledError struct {
 func (e *TaskCancelledError) Error() string {
 	return fmt.Sprintf("task %q was cancelled", e.TaskID)
 }
+
+// TaskUnresolvedError is returned by CallTool with WithTaskResolution when it
+// stopped following a task before the task ended, for example because ctx was
+// done. The task may still be running: use TaskID to resolve or cancel it.
+type TaskUnresolvedError struct {
+	TaskID string
+	Err    error
+}
+
+func (e *TaskUnresolvedError) Error() string {
+	return fmt.Sprintf("task %q not resolved: %v", e.TaskID, e.Err)
+}
+
+func (e *TaskUnresolvedError) Unwrap() error { return e.Err }
 
 // resolveOptions configures a ResolveTask call.
 type resolveOptions struct {
@@ -130,6 +149,9 @@ func (c *Client) ResolveTask(
 			if err != nil {
 				return nil, fmt.Errorf("task input: %w", err)
 			}
+			if !answersAny(result.InputRequests, responses) {
+				return nil, ErrTaskInputUnanswered
+			}
 			if _, err := c.UpdateTask(ctx, mcp.UpdateTaskRequest{
 				Params: mcp.UpdateTaskParams{
 					TaskId:         taskID,
@@ -159,4 +181,13 @@ func (c *Client) ResolveTask(
 		case <-timer.C:
 		}
 	}
+}
+
+func answersAny(requests mcp.InputRequests, responses mcp.InputResponses) bool {
+	for key := range responses {
+		if _, ok := requests[key]; ok {
+			return true
+		}
+	}
+	return false
 }

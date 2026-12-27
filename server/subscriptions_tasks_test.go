@@ -1,8 +1,11 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -11,13 +14,14 @@ import (
 )
 
 // TestSubscriptionsListen_TaskIDsRequireExtension verifies capability gating
-// through JSON decoding and omits unsupported task subscriptions from the ack.
+// through JSON decoding, on a server that declares only the Tasks extension.
 func TestSubscriptionsListen_TaskIDsRequireExtension(t *testing.T) {
 	tests := []struct {
 		name          string
 		notifications map[string]any
 		capabilities  *mcp.ClientCapabilities
 		wantError     bool
+		wantTaskIDs   []string
 	}{
 		{
 			name:          "empty capabilities",
@@ -35,6 +39,7 @@ func TestSubscriptionsListen_TaskIDsRequireExtension(t *testing.T) {
 			name:          "declared Tasks extension",
 			notifications: map[string]any{"taskIds": []string{"some-task"}},
 			capabilities:  &mcp.ClientCapabilities{Extensions: map[string]any{mcp.ExtensionTasks: map[string]any{}}},
+			wantTaskIDs:   []string{"some-task"},
 		},
 		{
 			name:          "other subscriptions need no Tasks extension",
@@ -51,7 +56,9 @@ func TestSubscriptionsListen_TaskIDsRequireExtension(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			srv := NewMCPServer("gate-test", "1.0.0", WithTasksExtension())
 			session := newListenSession()
-			ctx := srv.WithContext(t.Context(), session)
+			streamCtx, endStream := context.WithCancel(t.Context())
+			defer endStream()
+			ctx := srv.WithContext(streamCtx, session)
 			meta := map[string]any{
 				mcp.MetaKeyProtocolVersion:    mcp.ProtocolVersion20260728,
 				mcp.MetaKeyClientCapabilities: tt.capabilities,
@@ -61,6 +68,10 @@ func TestSubscriptionsListen_TaskIDsRequireExtension(t *testing.T) {
 				"params": map[string]any{"_meta": meta, "notifications": tt.notifications},
 			})
 			require.NoError(t, err)
+			if tt.wantTaskIDs != nil {
+				// An accepted subscription stays open until its context ends.
+				time.AfterFunc(50*time.Millisecond, endStream)
+			}
 			response := srv.HandleMessage(ctx, request)
 			if tt.wantError {
 				errorResponse, ok := response.(mcp.JSONRPCError)
@@ -77,10 +88,10 @@ func TestSubscriptionsListen_TaskIDsRequireExtension(t *testing.T) {
 				assert.Equal(t, mcp.MethodNotificationSubscriptionsAcknowledged, ack.Method)
 				filter, ok := ack.Params.AdditionalFields["notifications"].(mcp.SubscriptionFilter)
 				require.True(t, ok)
-				assert.Empty(t, filter.TaskIDs, "unsupported task subscriptions must not be acknowledged")
+				assert.Equal(t, tt.wantTaskIDs, filter.TaskIDs)
 				wire, err := json.Marshal(ack)
 				require.NoError(t, err)
-				assert.NotContains(t, string(wire), "taskIds")
+				assert.Equal(t, tt.wantTaskIDs != nil, strings.Contains(string(wire), "taskIds"))
 			default:
 				t.Fatal("missing subscription acknowledgement")
 			}

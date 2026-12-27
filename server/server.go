@@ -1869,9 +1869,8 @@ func (s *MCPServer) handleListResources(
 	}
 
 	for _, skill := range s.visibleSkills(ctx) {
-		if _, taken := resourceMap[skill.URI]; !taken {
-			resourceMap[skill.URI] = skillMDResource(skill)
-		}
+		// A skill also wins over a resource with its URI in resources/read.
+		resourceMap[skill.URI] = skillMDResource(skill)
 	}
 
 	// Sort the resources by name, then URI

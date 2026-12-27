@@ -215,10 +215,12 @@ func (s *MCPServer) allowedSubscriptions(want mcp.SubscriptionFilter) mcp.Subscr
 	if len(want.ResourceSubscriptions) > 0 && s.capabilities.resources != nil && s.capabilities.resources.subscribe {
 		allowed.ResourceSubscriptions = append([]string(nil), want.ResourceSubscriptions...)
 	}
-	// Task notifications are agreed when the server runs tasks at all; the
+	// Task notifications are agreed when the server runs tasks at all, through
+	// the legacy capability or the extension alone; the
 	// tasks extension capability gate has already rejected non-declaring
 	// requesters upstream in handleSubscriptionsListen.
-	if len(want.TaskIDs) > 0 && s.capabilities.tasks != nil {
+	_, tasksExtension := s.capabilities.extensions[mcp.ExtensionTasks]
+	if len(want.TaskIDs) > 0 && (s.capabilities.tasks != nil || tasksExtension) {
 		allowed.TaskIDs = append([]string(nil), want.TaskIDs...)
 	}
 	return allowed

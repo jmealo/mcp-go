@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"io/fs"
 	"testing"
 	"testing/fstest"
 
@@ -32,6 +33,12 @@ func skillTestFS() fstest.MapFS {
 		"skills/anchor/SKILL.md":       {Data: []byte("---\nname: anchor\ndescription: &d x\nsummary: *d\n---\n")},
 		"skills/merge/SKILL.md":        {Data: []byte("---\nname: merge\ndescription: x\nmetadata:\n  <<: {a: b}\n---\n")},
 		"skills/custom-tag/SKILL.md":   {Data: []byte("---\nname: custom-tag\ndescription: !thing x\n---\n")},
+		"skills/octal/SKILL.md":        {Data: []byte("---\nname: octal\ndescription: x\nmode: 017\n---\n")},
+		"skills/separator/SKILL.md":    {Data: []byte("---\nname: separator\ndescription: x\nsize: 1_000\n---\n")},
+		"skills/float-sep/SKILL.md":    {Data: []byte("---\nname: float-sep\ndescription: x\nsize: 1_000.5\n---\n")},
+		"skills/big-int/SKILL.md":      {Data: []byte("---\nname: big-int\ndescription: x\nsize: 12345678901234567890\n---\n")},
+		"skills/symlink/SKILL.md":      {Data: []byte("---\nname: symlink\ndescription: x\n---\n")},
+		"skills/symlink/link":          {Mode: fs.ModeSymlink},
 		"skills/quoted/SKILL.md":       {Data: []byte("---\nname: quoted\ndescription: x\nupdated: \"2026-12-21\"\nmetadata:\n  \"1\": one\n  n: 3\n  ok: true\n---\n")},
 	}
 }
@@ -74,20 +81,54 @@ func TestNewSkillFromFS_ManifestMatchesServedBytes(t *testing.T) {
 }
 
 func TestNewSkillFromFS_Rejects(t *testing.T) {
-	for dir, reason := range map[string]string{
-		"skills/bad-name":   "frontmatter name differs from the folder",
-		"skills/no-md":      "no SKILL.md",
-		"skills/no-fm":      "no frontmatter",
-		"skills/open-fm":    "frontmatter never closed",
-		"skills/missing":    "directory does not exist",
-		"skills/int-key":    "a non-string key cannot be sent as JSON",
-		"skills/date":       "an unquoted date becomes a timestamp",
+	for dir, want := range map[string]string{
+		"skills/bad-name":   "name",
+		"skills/no-md":      "SKILL.md",
+		"skills/no-fm":      "frontmatter",
+		"skills/open-fm":    "frontmatter",
+		"skills/missing":    "not exist",
+		"skills/int-key":    "must be a string",
+		"skills/date":       "!!timestamp; quote it",
 		"skills/anchor":     "anchors and aliases",
-		"skills/merge":      "merge keys",
-		"skills/custom-tag": "custom YAML tags",
+		"skills/merge":      "<<",
+		"skills/custom-tag": "!thing; quote it",
+		"skills/octal":      "read differently",
+		"skills/separator":  "read differently",
+		"skills/float-sep":  "read differently",
+		"skills/big-int":    "read differently",
+		"skills/symlink":    "not a regular file",
 	} {
 		_, err := NewSkillFromFS(skillTestFS(), dir)
-		assert.Error(t, err, reason)
+		assert.ErrorContains(t, err, want, dir)
+	}
+}
+
+func TestSkills_WinOverResourceWithSameURI(t *testing.T) {
+	srv := NewMCPServer("skills", "1.0.0")
+	srv.AddResource(mcp.NewResource("skill://pdf/SKILL.md", "static-pdf"),
+		func(context.Context, mcp.ReadResourceRequest) ([]mcp.ResourceContents, error) {
+			return []mcp.ResourceContents{mcp.TextResourceContents{URI: "skill://pdf/SKILL.md", Text: "static"}}, nil
+		})
+	srv.AddSkills(mustSkill(t, "skills/pdf"))
+
+	list, err := json.Marshal(handle(t, srv, t.Context(), `{"jsonrpc":"2.0","id":1,"method":"resources/list"}`))
+	require.NoError(t, err)
+	assert.NotContains(t, string(list), "static-pdf")
+	read, err := json.Marshal(handle(t, srv, t.Context(), `{"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"skill://pdf/SKILL.md"}}`))
+	require.NoError(t, err)
+	assert.Contains(t, string(read), "Fill PDF forms")
+}
+
+func TestAddSkills_NotifiesResourceListChanged(t *testing.T) {
+	srv := NewMCPServer("skills", "1.0.0", WithResourceCapabilities(false, true))
+	notify := make(chan mcp.JSONRPCNotification, 1)
+	require.NoError(t, srv.RegisterSession(t.Context(), &fakeSession{sessionID: "s", notificationChannel: notify, initialized: true}))
+	srv.AddSkills(mustSkill(t, "skills/pdf"))
+	select {
+	case n := <-notify:
+		assert.Equal(t, mcp.MethodNotificationResourcesListChanged, n.Method)
+	default:
+		t.Fatal("no list_changed notification")
 	}
 }
 
