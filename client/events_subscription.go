@@ -269,14 +269,19 @@ func (c *Client) runPollSubscription(ctx context.Context, sub *EventSubscription
 			}
 		}
 		gap = false
+		advanced := cursor == nil || result.Cursor == nil || *cursor != *result.Cursor
 		cursor = result.Cursor
 		sub.setCursor(cursor)
 
-		if result.HasMore {
+		// A page that leaves the cursor in place would repeat without end, so
+		// the next poll waits even when the server says that more is ready.
+		if result.HasMore && advanced {
 			continue
 		}
 		// The replay bound holds until the resumed backlog is drained.
-		maxAge = nil
+		if !result.HasMore {
+			maxAge = nil
+		}
 		wait := max(time.Duration(result.NextPollMs)*time.Millisecond, floor)
 		if !sleepContext(ctx, wait) {
 			sub.finish(nil)

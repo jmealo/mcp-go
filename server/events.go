@@ -726,6 +726,11 @@ func (s *MCPServer) pollCheck(
 		return result, nil
 	}
 	result.Truncated = checked.Truncated
+	// HasMore tells the client to poll again at once. Without a new cursor
+	// that poll would get the same page, so the client waits instead.
+	if *checked.Cursor == *cursor {
+		result.HasMore = false
+	}
 
 	now := time.Now()
 	for _, input := range checked.Events {
@@ -928,13 +933,18 @@ func (s *MCPServer) acquireEventLease(
 ) (*eventLease, error) {
 	s.events.mu.Lock()
 	for {
-		if current, ok := s.events.entries[key.name]; !ok {
+		current, ok := s.events.entries[key.name]
+		if !ok {
 			s.events.mu.Unlock()
 			return nil, eventNotFound(key.name)
-		} else if current.generation != entry.generation {
+		}
+		if current.generation != entry.generation {
 			s.events.mu.Unlock()
 			return nil, errEventReplaced
 		}
+		// A compatible replacement keeps the generation: a lease that starts
+		// now runs the new definition's callbacks.
+		entry = current
 		if lease, ok := s.events.leases[key]; ok {
 			if lease.terminated != nil && lease.timer != nil {
 				delete(s.events.leases, key)
