@@ -77,4 +77,8 @@ func TestEvents_NextPollIsCappedAtHalfTheSubscriptionTTL(t *testing.T) {
 			require.Equal(t, tt.want, nextPollInterval(tt.suggested, options))
 		})
 	}
+	t.Run("a long default is capped", func(t *testing.T) {
+		options := EventsOptions{PollSubscriptionTTL: 30 * time.Second}.withDefaults()
+		require.Equal(t, 15*time.Second, nextPollInterval(0, options))
+	})
 }
