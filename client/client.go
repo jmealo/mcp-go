@@ -953,7 +953,12 @@ func (c *Client) CallTool(
 	// when the caller opted in; otherwise the typed error reaches them.
 	var taskHandle *mcp.UnsupportedTaskResultError
 	if err != nil && c.taskResolution && errors.As(err, &taskHandle) {
-		return c.ResolveTask(ctx, taskHandle.TaskID)
+		result, err = c.ResolveTask(ctx, taskHandle.TaskID)
+		var failed *TaskFailedError
+		var cancelled *TaskCancelledError
+		if err != nil && !errors.As(err, &failed) && !errors.As(err, &cancelled) {
+			err = &TaskUnresolvedError{TaskID: taskHandle.TaskID, Err: err}
+		}
 	}
 	return result, err
 }

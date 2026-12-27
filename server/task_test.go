@@ -1034,6 +1034,9 @@ func TestMCPServer_TaskStatusNotifications(t *testing.T) {
 			assert.NotEmpty(t, params["lastUpdatedAt"])
 			assert.Equal(t, int64(60000), params["ttlMs"])
 			assert.Equal(t, int64(5000), params["pollIntervalMs"])
+			// 2025-11-25 clients read the old names.
+			assert.Equal(t, int64(60000), params["ttl"])
+			assert.Equal(t, int64(5000), params["pollInterval"])
 
 		case <-time.After(1 * time.Second):
 			t.Fatal("Expected task status notification but none received")
@@ -1125,6 +1128,8 @@ func TestMCPServer_TaskStatusNotifications(t *testing.T) {
 
 			assert.Equal(t, int64(30000), params["ttlMs"])
 			assert.Equal(t, int64(2000), params["pollIntervalMs"])
+			assert.Equal(t, int64(30000), params["ttl"])
+			assert.Equal(t, int64(2000), params["pollInterval"])
 
 		case <-time.After(1 * time.Second):
 			t.Fatal("Expected task status notification but none received")

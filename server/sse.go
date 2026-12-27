@@ -504,18 +504,19 @@ func (s *SSEServer) Start(addr string) error {
 // Shutdown gracefully stops the SSE server, closing all active sessions
 // and shutting down the HTTP server. Once an owned HTTP server has been
 // shut down, Start and new SSE or message requests fail, and tasks started
-// through the server are cancelled. Shutdown before an HTTP server exists is
-// a no-op so a later Start can still listen.
+// through the server are cancelled, except with a TaskStore, where they stay
+// running in the store for the next server to resume. Shutdown before an HTTP
+// server exists is a no-op so a later Start can still listen.
 func (s *SSEServer) Shutdown(ctx context.Context) error {
-	if s.server != nil {
-		s.server.StopTaskStore() // durable tasks: stop store retries and purge
-	}
 	s.mu.RLock()
 	srv := s.srv
 	s.mu.RUnlock()
 
 	if srv == nil {
 		return nil
+	}
+	if s.server != nil {
+		s.server.StopTaskStore() // durable tasks: stop store retries and purge
 	}
 	// Reject new work before closing sessions so a connection accepted
 	// during shutdown observes the closed server and exits.

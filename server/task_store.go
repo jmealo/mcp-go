@@ -43,7 +43,9 @@ type TaskRecord struct {
 	Modern bool `json:"modern,omitempty"`
 	// Protocol is the creating request's protocol info, restored on resume.
 	Protocol *RequestProtocolInfo `json:"protocol,omitempty"`
-	// Request is the original tools/call request, re-run on resume.
+	// Request is the tools/call request to run on resume. After an answered
+	// input round it includes the client's answers, which a person may have
+	// typed; they are kept until the record is deleted, so set a TTL.
 	Request json.RawMessage `json:"request,omitempty"`
 	// Result is the tool result (a CallToolResult) once the task completed.
 	Result json.RawMessage `json:"result,omitempty"`
@@ -73,7 +75,10 @@ type TaskRecordError struct {
 
 // TaskStore holds task records. Implementations must be safe for concurrent
 // use, and Update must be atomic: compare Revision, reject terminal records,
-// and write, as one step.
+// and write, as one step. Creation and ordinary state writes use contexts that
+// are never cancelled (a state change must not be lost to its request ending);
+// writes made by ResumeTasks keep its caller's context. An implementation must
+// put its own deadline on every call.
 type TaskStore interface {
 	// Create stores a new record with Revision 1. ErrTaskExists if the ID is taken.
 	Create(ctx context.Context, rec TaskRecord) (TaskRecord, error)
@@ -103,14 +108,14 @@ type TaskStore interface {
 // live only in this process.
 //
 // Task records keep the creating session's ID, and a task is only visible to
-// that session (or to requests without one). After a restart, a stateful
+// that session. After a restart, a stateful
 // client that comes back with a new session ID cannot reach its tasks;
 // keep session IDs stable across restarts (a persistent SessionIdManager)
 // or use stateless requests.
 //
 // Shutdown: StopTaskStore must run at process shutdown. The streamable HTTP
-// and SSE servers' Shutdown call it; with stdio or a custom transport, call
-// it yourself.
+// and SSE servers' Shutdown call it; with stdio, a custom transport, or an SSE
+// server used only as an http.Handler, call it yourself.
 func WithTaskStore(store TaskStore) ServerOption {
 	return func(s *MCPServer) {
 		s.taskStore = store

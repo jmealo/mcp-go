@@ -14,7 +14,9 @@ import (
 	"mime"
 	"net/url"
 	"path"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -56,7 +58,13 @@ func WithSkillFilter(filter SkillFilterFunc) ServerOption {
 
 // NewSkillFromFS reads the skill in directory dir of fsys. The skill's name is
 // the last element of dir and must equal the name in SKILL.md's frontmatter.
-// Every regular file under dir is served, at skill://<name>/<path>.
+// Every file under dir is served, at skill://<name>/<path>.
+//
+// It returns an error for a skill clients could read differently: one with a
+// file that is not regular (such as a symlink), or with frontmatter that uses
+// anchors, aliases, merge keys, non-string keys, custom tags, unquoted
+// timestamps, or numbers YAML versions disagree on (017, 1_000, 1e3). Quote such
+// values. mcp.Skill.Validate gives the other limits.
 func NewSkillFromFS(fsys fs.FS, dir string) (ServerSkill, error) {
 	name := path.Base(dir)
 	prefix := skillURIScheme + name + "/"
@@ -169,6 +177,17 @@ var frontmatterTags = map[string]bool{
 	"!!map": true, "!!seq": true,
 }
 
+// plainFloat is the float form every YAML version reads the same: YAML 1.1
+// reads 1e3 and 1.0e3 as strings, because it needs a point and a signed exponent.
+var plainFloat = regexp.MustCompile(`^-?[0-9]+\.[0-9]+([eE][-+][0-9]+)?$`)
+
+// plainInt reports whether v is a decimal int64 with no leading zero, plus
+// sign or separators: the integer form every YAML version reads the same.
+func plainInt(v string) bool {
+	n, err := strconv.ParseInt(v, 10, 64)
+	return err == nil && strconv.FormatInt(n, 10) == v
+}
+
 // checkFrontmatterNode rejects YAML whose JSON form would differ from what a
 // client reads in SKILL.md: anchors and aliases, merge keys, non-string keys,
 // and values YAML retypes, such as unquoted timestamps.
@@ -178,6 +197,9 @@ func checkFrontmatterNode(n *yaml.Node) error {
 	}
 	if n.Kind != yaml.DocumentNode && !frontmatterTags[n.Tag] {
 		return fmt.Errorf("line %d: value %q has YAML type %s; quote it", n.Line, n.Value, n.Tag)
+	}
+	if n.Tag == "!!int" && !plainInt(n.Value) || n.Tag == "!!float" && !plainFloat.MatchString(n.Value) {
+		return fmt.Errorf("line %d: number %q is read differently by YAML versions; quote it", n.Line, n.Value)
 	}
 	for i, child := range n.Content {
 		if n.Kind == yaml.MappingNode && i%2 == 0 && child.Tag != "!!str" {
@@ -212,6 +234,10 @@ func (s *MCPServer) AddSkills(skills ...ServerSkill) {
 		s.skills[skill.entry.URI] = skill
 	}
 	s.skillsMu.Unlock()
+
+	if s.capabilities.resources.listChanged {
+		s.SendNotificationToAllClients(mcp.MethodNotificationResourcesListChanged, nil)
+	}
 }
 
 // visibleSkills returns the skills the request may see, sorted by URI.

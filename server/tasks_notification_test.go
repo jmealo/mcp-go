@@ -8,6 +8,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"sync"
 	"testing"
 	"time"
 
@@ -50,6 +51,9 @@ func subscribeToTask(t *testing.T, srv *MCPServer, taskIDs ...string) (*listenSe
 	select {
 	case ack := <-session.notify:
 		require.Equal(t, mcp.MethodNotificationSubscriptionsAcknowledged, ack.Method)
+		agreed, ok := ack.Params.AdditionalFields["notifications"].(mcp.SubscriptionFilter)
+		require.True(t, ok)
+		require.Equal(t, taskIDs, agreed.TaskIDs)
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for subscriptions/acknowledged")
 	}
@@ -72,8 +76,8 @@ func TestSubscriptionsListen_TaskIDsEchoedInAck(t *testing.T) {
 	session, stop := subscribeToTask(t, srv, "task-a", "task-b")
 	defer stop()
 
-	// Drain the ack (subscribeToTask already consumed it); nothing else may
-	// arrive on a stream with no activity.
+	// subscribeToTask consumed the ack and checked its task IDs; nothing else
+	// may arrive on a stream with no activity.
 	select {
 	case n := <-session.notify:
 		t.Fatalf("unexpected notification %q on idle subscription", n.Method)
@@ -204,4 +208,72 @@ func mustMarshal(t *testing.T, v any) string {
 	raw, err := json.Marshal(v)
 	require.NoError(t, err)
 	return string(raw)
+}
+
+func TestTaskNotifications_FinishedBeforeSubscribing(t *testing.T) {
+	srv := NewMCPServer("push-test", "1.0.0", WithTasksExtension())
+	entry, err := srv.createTask(buildModernContext(srv.WithContext(t.Context(), newListenSession()), srv), "fast-task", "deploy", nil, nil)
+	require.NoError(t, err)
+	srv.completeTask(entry, mcp.NewToolResultText("deployed"), nil)
+
+	session, stop := subscribeToTask(t, srv, "fast-task")
+	defer stop()
+	select {
+	case n := <-session.notify:
+		assert.Equal(t, mcp.MethodNotificationTasks, n.Method)
+		assert.Equal(t, "fast-task", n.Params.AdditionalFields["taskId"])
+		assert.EqualValues(t, mcp.TaskStatusCompleted, n.Params.AdditionalFields["status"])
+	case <-time.After(2 * time.Second):
+		t.Fatal("a task that finished before the subscription was never reported")
+	}
+}
+
+func TestTaskNotifications_MissedStateKeepsSessionsApart(t *testing.T) {
+	srv := NewMCPServer("push-test", "1.0.0", WithTasksExtension())
+	entry, err := srv.createTask(buildModernContext(t.Context(), srv), "foreign-task", "deploy", nil, nil)
+	require.NoError(t, err)
+	srv.completeTask(entry, mcp.NewToolResultText("deployed"), nil)
+
+	session, stop := subscribeToTask(t, srv, "foreign-task")
+	stop()
+	assert.Empty(t, session.notify)
+}
+
+// changeWhileSendingSession completes the task while the first catch-up is
+// being sent, so the newer state is reported before the older one arrives.
+type changeWhileSendingSession struct {
+	*listenSession
+	change func()
+	once   sync.Once
+}
+
+func (c *changeWhileSendingSession) NotificationChannel() chan<- mcp.JSONRPCNotification {
+	c.once.Do(c.change)
+	return c.listenSession.NotificationChannel()
+}
+
+func TestTaskNotifications_MissedStateEndsWithNewest(t *testing.T) {
+	srv := NewMCPServer("push-test", "1.0.0", WithTasksExtension())
+	ctx := buildModernContext(t.Context(), srv)
+	entry, err := srv.createTask(ctx, "parked", "deploy", nil, nil)
+	require.NoError(t, err)
+	srv.tasksMu.Lock()
+	entry.task.Status = mcp.TaskStatusInputRequired
+	srv.tasksMu.Unlock()
+
+	session := &changeWhileSendingSession{listenSession: newListenSession()}
+	session.change = func() { srv.completeTask(entry, mcp.NewToolResultText("done"), nil) }
+	srv.notifyMissedTaskStates(ctx, session, []string{"parked"})
+
+	var last mcp.JSONRPCNotification
+	for len(session.notify) > 0 {
+		last = <-session.notify
+	}
+	assert.EqualValues(t, mcp.TaskStatusCompleted, last.Params.AdditionalFields["status"])
+}
+
+func TestSubscriptionsListen_DuplicateTaskIDsAreDropped(t *testing.T) {
+	srv := NewMCPServer("push-test", "1.0.0", WithTasksExtension())
+	allowed := srv.allowedSubscriptions(mcp.SubscriptionFilter{TaskIDs: []string{"b", "a", "b"}})
+	assert.Equal(t, []string{"b", "a"}, allowed.TaskIDs)
 }

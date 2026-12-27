@@ -33,7 +33,10 @@ func WithTaskAdmission(admit func(context.Context) error) ServerOption {
 // for a reason local to this server: the task limit, a tool not registered
 // here, an admission refusal, or a WithResumeContext error that wraps
 // ErrResumeLocal. Skipped tasks are reported in ResumeReport.Skipped and are
-// not written, so another server (or a later resume) can take them.
+// not written, so another server (or a later resume) can take them. The one
+// exception is an admission refusal that starts while the task is being
+// claimed: that record keeps this server's Owner without running, so the
+// store's lease must let another server claim it.
 func WithResumeSkipLocal() ServerOption {
 	return func(s *MCPServer) { s.resumeSkipLocal = true }
 }

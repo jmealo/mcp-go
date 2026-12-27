@@ -539,12 +539,12 @@ func TestTaskInputRequired_PartialResponses(t *testing.T) {
 func TestTaskInputRequired_CancelWhileParked(t *testing.T) {
 	srv := NewMCPServer("test", "1.0.0", WithTaskCapabilities(true, true, true), WithTasksExtension())
 
-	var resumed atomic.Bool
+	var calls atomic.Int32
 	srv.AddTool(
 		mcp.NewTool("waits", mcp.WithTaskSupport(mcp.TaskSupportOptional)),
 		func(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			calls.Add(1)
 			if len(req.Params.InputResponses) > 0 {
-				resumed.Store(true)
 				return mcp.NewToolResultText("done"), nil
 			}
 			return NewInputRequestBuilder("").
@@ -576,7 +576,7 @@ func TestTaskInputRequired_CancelWhileParked(t *testing.T) {
 
 	// Give the executor a moment, it must not have resumed the handler.
 	time.Sleep(50 * time.Millisecond)
-	assert.False(t, resumed.Load(), "handler must not resume after cancellation")
+	assert.EqualValues(t, 1, calls.Load(), "handler must not run again after cancellation")
 }
 
 // TestTaskInputRequired_SlotFreedOnExpiry verifies that TTL cleanup of a task

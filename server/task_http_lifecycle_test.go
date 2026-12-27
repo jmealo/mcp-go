@@ -179,9 +179,7 @@ func TestTaskHTTPLifecycle_CancelViaTasksCancel(t *testing.T) {
 	require.Equal(t, http.StatusOK, cancelResp.StatusCode)
 	cancelResp.Body.Close()
 
-	// Poll tasks/get until the task reaches a terminal state.
-	// Verify the task reaches a terminal state.
-	var lastStatus string
+	// Poll tasks/get until the task is cancelled.
 	require.Eventually(t, func() bool {
 		getResp, err := postSessionJSON(ts.URL, sessionID, map[string]any{
 			"jsonrpc": "2.0", "id": 4, "method": "tasks/get",
@@ -200,10 +198,8 @@ func TestTaskHTTPLifecycle_CancelViaTasksCancel(t *testing.T) {
 		if err := json.Unmarshal(parseSSEOrJSON(body), &gr); err != nil {
 			return false
 		}
-		lastStatus = gr.Result.Status
-		s := gr.Result.Status
-		return s == "cancelled" || s == "failed" || s == "completed"
-	}, 3*time.Second, 100*time.Millisecond, "task status: %s", lastStatus)
+		return gr.Result.Status == "cancelled"
+	}, 3*time.Second, 100*time.Millisecond)
 }
 
 // TestTaskHTTPLifecycle_ContextNotCancelledOnAllTransports verifies that task

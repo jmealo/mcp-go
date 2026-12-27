@@ -662,7 +662,9 @@ func (s *StreamableHTTPServer) Start(addr string) error {
 
 // Shutdown gracefully stops the server, closing all active sessions
 // and shutting down the HTTP server. Tasks started through this server are
-// cancelled, including any a request starts after Shutdown.
+// cancelled, including any a request starts after Shutdown. With a TaskStore
+// they are not cancelled: they stay running in the store for the next server
+// to resume.
 func (s *StreamableHTTPServer) Shutdown(ctx context.Context) error {
 	if s.server != nil {
 		s.server.StopTaskStore() // durable tasks: stop store retries and purge

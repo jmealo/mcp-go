@@ -1,9 +1,12 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
+	"reflect"
 
 	"github.com/mark3labs/mcp-go/mcp"
 )
@@ -72,6 +75,60 @@ func taskNotificationParams(result mcp.GetTaskResult) (mcp.NotificationParams, e
 	return mcp.NotificationParams{AdditionalFields: fields}, nil
 }
 
+func (s *MCPServer) taskNotification(entry *taskEntry) (mcp.JSONRPCNotification, error) {
+	notification := mcp.JSONRPCNotification{
+		JSONRPC:      mcp.JSONRPC_VERSION,
+		Notification: mcp.Notification{Method: mcp.MethodNotificationTasks},
+	}
+	result, err := s.detailedTaskSnapshot(entry)
+	if err != nil {
+		return notification, err
+	}
+	notification.Params, err = taskNotificationParams(result)
+	return notification, err
+}
+
+// maxMissedTaskStates bounds the store reads one subscriptions/listen causes.
+const maxMissedTaskStates = 100
+
+// notifyMissedTaskStates sends a new subscriber the state of each task that
+// left working before the subscription began, which no later change reports.
+func (s *MCPServer) notifyMissedTaskStates(ctx context.Context, session ClientSession, taskIDs []string) {
+	if len(taskIDs) > maxMissedTaskStates {
+		s.logTaskStore("task subscription: current state sent only for the first tasks",
+			"requested", len(taskIDs), "limit", maxMissedTaskStates)
+		taskIDs = taskIDs[:maxMissedTaskStates]
+	}
+	for _, id := range taskIDs {
+		entry, err := s.getTaskEntry(ctx, id)
+		if err != nil {
+			if errors.Is(err, errTaskStoreFailure) {
+				s.logTaskStore("task store: task not read for a new subscriber; its current state was not sent", "task", id, "error", err)
+			}
+			continue
+		}
+		s.tasksMu.RLock()
+		working := entry.task.Status == mcp.TaskStatusWorking
+		s.tasksMu.RUnlock()
+		if working {
+			continue
+		}
+		// A change made while sending may have been reported first, so send
+		// again until the last state sent is the current one.
+		var sent mcp.NotificationParams
+		for {
+			notification, err := s.taskNotification(entry)
+			if err != nil || reflect.DeepEqual(notification.Params, sent) {
+				break
+			}
+			if s.sendNotificationToSpecificClient(session, notification) != nil {
+				break
+			}
+			sent = notification.Params
+		}
+	}
+}
+
 // notifyTaskSubscribers pushes a notifications/tasks notification carrying
 // the complete DetailedTask to every session that subscribed to the task's ID
 // via subscriptions/listen. Sessions without an active task subscription are
@@ -81,22 +138,12 @@ func taskNotificationParams(result mcp.GetTaskResult) (mcp.NotificationParams, e
 // Delivery is best-effort: blocked notification channels drop the
 // notification, and the client can always fall back to polling tasks/get.
 func (s *MCPServer) notifyTaskSubscribers(entry *taskEntry) {
-	result, err := s.detailedTaskSnapshot(entry)
+	notification, err := s.taskNotification(entry)
 	if err != nil {
 		// The detailed payload cannot be encoded; the poll path reports the
 		// same failure to the client, so there is nothing sound to push.
 		return
 	}
-	params, err := taskNotificationParams(result)
-	if err != nil {
-		return
-	}
-
-	notification := mcp.JSONRPCNotification{
-		JSONRPC:      mcp.JSONRPC_VERSION,
-		Notification: mcp.Notification{Method: mcp.MethodNotificationTasks},
-	}
-	notification.Params = params
 
 	taskID := entry.task.TaskId
 

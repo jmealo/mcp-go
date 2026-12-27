@@ -115,6 +115,57 @@ func Run(t *testing.T, newStore NewStore) {
 		}
 	})
 
+	t.Run("update stores owner, input requests and outcome", func(t *testing.T) {
+		s, _ := fresh(t)
+		rec := record("a", "sess", mcp.TaskStatusWorking)
+		rec.Owner = "server-1"
+		rec = mustCreate(t, s, rec)
+		if got, err := s.Get(ctx, "a"); err != nil || got.Owner != "server-1" {
+			t.Fatalf("Owner after Create = %q, %v; want server-1", got.Owner, err)
+		}
+
+		rec.Owner = "server-2"
+		rec.Task.Status = mcp.TaskStatusInputRequired
+		if err := json.Unmarshal([]byte(`{"k1":{"method":"elicitation/create","params":{"message":"Name?"}}}`), &rec.InputRequests); err != nil {
+			t.Fatal(err)
+		}
+		rec, err := s.Update(ctx, rec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := s.Get(ctx, "a")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Owner != "server-2" {
+			t.Fatalf("Owner after Update = %q, want server-2", got.Owner)
+		}
+		if got.InputRequests["k1"].Method != "elicitation/create" {
+			t.Fatalf("InputRequests after Update = %+v", got.InputRequests)
+		}
+
+		rec.InputRequests = nil
+		rec.Task.Status = mcp.TaskStatusFailed
+		rec.Result = json.RawMessage(`{"content":[]}`)
+		rec.Error = &server.TaskRecordError{
+			Details:   mcp.JSONRPCErrorDetails{Code: mcp.INTERNAL_ERROR, Message: "boom"},
+			Cancelled: true,
+		}
+		if _, err := s.Update(ctx, rec); err != nil {
+			t.Fatal(err)
+		}
+		got, err = s.Get(ctx, "a")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got.Result) == 0 {
+			t.Fatal("Result was not stored")
+		}
+		if got.Error == nil || got.Error.Details.Code != mcp.INTERNAL_ERROR || got.Error.Details.Message != "boom" || !got.Error.Cancelled {
+			t.Fatalf("Error after Update = %+v", got.Error)
+		}
+	})
+
 	t.Run("create rejects a taken id", func(t *testing.T) {
 		s, _ := fresh(t)
 		mustCreate(t, s, record("a", "", mcp.TaskStatusWorking))

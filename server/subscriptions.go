@@ -169,6 +169,8 @@ func (s *MCPServer) handleSubscriptionsListen(
 		}
 	}
 
+	s.notifyMissedTaskStates(ctx, session, allowed.TaskIDs)
+
 	// Hold the stream open for as long as anything was subscribed. When the
 	// filter is empty there is nothing to deliver, so close immediately.
 	if !allowed.IsEmpty() {
@@ -215,11 +217,19 @@ func (s *MCPServer) allowedSubscriptions(want mcp.SubscriptionFilter) mcp.Subscr
 	if len(want.ResourceSubscriptions) > 0 && s.capabilities.resources != nil && s.capabilities.resources.subscribe {
 		allowed.ResourceSubscriptions = append([]string(nil), want.ResourceSubscriptions...)
 	}
-	// Task notifications are agreed when the server runs tasks at all; the
+	// Task notifications are agreed when the server runs tasks at all, through
+	// the legacy capability or the extension alone; the
 	// tasks extension capability gate has already rejected non-declaring
 	// requesters upstream in handleSubscriptionsListen.
-	if len(want.TaskIDs) > 0 && s.capabilities.tasks != nil {
-		allowed.TaskIDs = append([]string(nil), want.TaskIDs...)
+	_, tasksExtension := s.capabilities.extensions[mcp.ExtensionTasks]
+	if len(want.TaskIDs) > 0 && (s.capabilities.tasks != nil || tasksExtension) {
+		seen := make(map[string]struct{}, len(want.TaskIDs))
+		for _, id := range want.TaskIDs {
+			if _, dup := seen[id]; !dup {
+				seen[id] = struct{}{}
+				allowed.TaskIDs = append(allowed.TaskIDs, id)
+			}
+		}
 	}
 	return allowed
 }
