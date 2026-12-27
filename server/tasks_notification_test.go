@@ -50,6 +50,9 @@ func subscribeToTask(t *testing.T, srv *MCPServer, taskIDs ...string) (*listenSe
 	select {
 	case ack := <-session.notify:
 		require.Equal(t, mcp.MethodNotificationSubscriptionsAcknowledged, ack.Method)
+		agreed, ok := ack.Params.AdditionalFields["notifications"].(mcp.SubscriptionFilter)
+		require.True(t, ok)
+		require.Equal(t, taskIDs, agreed.TaskIDs)
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for subscriptions/acknowledged")
 	}
@@ -72,8 +75,8 @@ func TestSubscriptionsListen_TaskIDsEchoedInAck(t *testing.T) {
 	session, stop := subscribeToTask(t, srv, "task-a", "task-b")
 	defer stop()
 
-	// Drain the ack (subscribeToTask already consumed it); nothing else may
-	// arrive on a stream with no activity.
+	// subscribeToTask consumed the ack and checked its task IDs; nothing else
+	// may arrive on a stream with no activity.
 	select {
 	case n := <-session.notify:
 		t.Fatalf("unexpected notification %q on idle subscription", n.Method)
