@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -60,4 +61,20 @@ func TestEvents_LeaseStartedDuringACompatibleReplacementRunsTheNewCallbacks(t *t
 	require.NoError(t, err)
 	srv.DeleteEvents("tick")
 	assert.Equal(t, []string{"new on", "new off"}, ran)
+}
+
+func TestEvents_NextPollIsCappedAtHalfTheSubscriptionTTL(t *testing.T) {
+	options := EventsOptions{PollSubscriptionTTL: time.Minute, DefaultNextPoll: 10 * time.Second}
+	for _, tt := range []struct {
+		name            string
+		suggested, want time.Duration
+	}{
+		{"no suggestion uses the default", 0, 10 * time.Second},
+		{"a short suggestion is kept", 5 * time.Second, 5 * time.Second},
+		{"a long suggestion is capped", 5 * time.Minute, 30 * time.Second},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, nextPollInterval(tt.suggested, options))
+		})
+	}
 }
